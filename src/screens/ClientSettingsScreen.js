@@ -8,8 +8,8 @@ import { doc, getDoc, updateDoc } from 'firebase/firestore';
 import { Audio } from 'expo-av';
 import { db } from '../firebaseConfig';
 import * as wa from '../services/Whatsappapi';
-import { subscribePrinters, savePrinter, removePrinter, validatePrinter, addDiscoveredPrinter, isDiscoveredAdded } from '../services/PrinterStore'; 
-import { checkBridge, listSystemPrinters, testPrinter, discoverPrinters } from '../services/PrintService'; 
+import { usePrintBridge } from '../services/usePrintBridge';
+import { downloadPrintBridgeExe } from '../services/printBridgeDownload';
 
 const SOUND_OPTIONS = [
   { name: 'Classic Bell', icon: 'notifications-outline', url: 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3' },
@@ -17,19 +17,6 @@ const SOUND_OPTIONS = [
   { name: 'Digital Alert', icon: 'pulse-outline', url: 'https://assets.mixkit.co/active_storage/sfx/2870/2870-preview.mp3' },
   { name: 'Notification Tone', icon: 'volume-medium-outline', url: 'https://assets.mixkit.co/active_storage/sfx/2872/2872-preview.mp3' },
 ];
-
-const PRINT_BRIDGE_URL = 'https://drive.google.com/file/d/1915o9N0a904ZGvZFQwfyfsnMzgFPaVta/view?usp=sharing';  // PrintBridge-Setup.exe ka link
-
-const PRINTER_MODES = [
-  { key: 'network', label: 'WiFi printer' },
-  { key: 'usb_silent', label: 'USB (direct print)' },
-  { key: 'browser', label: 'Browser print' },
-];
-const PRINTER_MODE_LABEL = { network: 'WIFI', usb_silent: 'USB', browser: 'BROWSER' };
-const blankPrinter = () => ({
-  id: '', name: '', mode: 'network', ip: '', port: '9100',
-  systemPrinterName: '', outletId: '', isDefault: false, fallbackToBrowser: true,
-});
 
 // Build a QR code image URL from Google Charts API (no extra dependency needed)
 const getQRUrl = (text) =>
@@ -105,17 +92,23 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
   const [openPicker, setOpenPicker] = useState(null);   // 'print' | 'review' | null
   const [savingAuto, setSavingAuto] = useState(false);
 
-  // Printers state
-  const [printers, setPrinters] = useState([]);
-  const [bridgeOnline, setBridgeOnline] = useState(null); // null = check ho raha hai
-  const [printerForm, setPrinterForm] = useState(null);   // null = form band
-  const [printerSaving, setPrinterSaving] = useState(false);
-  const [testingId, setTestingId] = useState('');
-  const [systemPrinters, setSystemPrinters] = useState([]);
-  const [sysOpen, setSysOpen] = useState(false);
-  const [scanning, setScanning] = useState(false);
-  const [found, setFound] = useState(null);   // null = abhi search nahi hua
-  const [addingKey, setAddingKey] = useState('');
+  // Printer Bridge state (auto-detect USB + WiFi printers on Settings page)
+  const {
+    isConnected: bridgeConnected,
+    printers: detectedPrinters,
+    discoveredWifiPrinters,
+    selectedPrinter,
+    selectPrinter,
+    loadingPrinters,
+    bridgeError,
+    fetchPrinters,
+    addWifiPrinter,
+    openWindowsPrinters,
+    testPrint,
+    reconnect: reconnectBridge,
+  } = usePrintBridge({ autoScanNetwork: Platform.OS === 'web' });
+  const [testingPrint, setTestingPrint] = useState(false);
+  const [addingWifiIp, setAddingWifiIp] = useState('');
 
   const screenWidth = useScreenWidth();
   const isWide = screenWidth >= 768;
@@ -182,13 +175,6 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
     if (!clientId) return;
     refreshWa();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientId]);
-
-  useEffect(() => {
-    if (!clientId) return;
-    const unsub = subscribePrinters(clientId, setPrinters, (e) => console.error('printers load error:', e.message));
-    checkBridge().then(setBridgeOnline);
-    return () => unsub();
   }, [clientId]);
 
   /* ── WhatsApp: connect / update ── */
@@ -480,93 +466,6 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
     }
     setSavingAuto(false);
   };
-
-    /* ── Printers ── */
-  const refreshBridge = async () => {
-    setBridgeOnline(null);
-    setBridgeOnline(await checkBridge());
-  };
-
-  const openPrinterForm = (p) => {
-    setPrinterForm(p ? { ...blankPrinter(), ...p, port: String(p.port || 9100) } : blankPrinter());
-    setSysOpen(false);
-  };
-
-  const loadSystemPrinters = async () => {
-    try {
-      setSystemPrinters(await listSystemPrinters());
-    } catch (e) {
-      setSystemPrinters([]);
-      wa.notify('Bridge nahi mila', e.message);
-    }
-  };
-
-  const handleSavePrinter = async () => {
-    const problem = validatePrinter(printerForm);
-    if (problem) { wa.notify('Adhoori jaankari', problem); return; }
-    setPrinterSaving(true);
-    try {
-      await savePrinter(clientId, printerForm, printers);
-      setPrinterForm(null);
-    } catch (e) {
-      wa.notify('Save nahi hua', e.message);
-    }
-    setPrinterSaving(false);
-  };
-
-  const handleDeletePrinter = async (p) => {
-    const ok = await wa.confirmAsync('Printer hatayein?', `"${p.name}" hata diya jayega.`, 'Hatayein');
-    if (!ok) return;
-    try { await removePrinter(p.id); } catch (e) { wa.notify('Error', e.message); }
-  };
-
-  const handleTestPrinter = async (p) => {
-    setTestingId(p.id);
-    const r = await testPrinter(p);
-    setTestingId('');
-    wa.notify(
-      r.ok ? '✓ Test print bheja' : 'Test print fail',
-      r.ok ? 'Printer se test slip nikalni chahiye.' : r.error
-    );
-  };
-
-    const handleScanPrinters = async () => {
-    setScanning(true);
-    setFound(null);
-    try {
-      const r = await discoverPrinters();
-      setFound(r);
-      setBridgeOnline(true);
-    } catch (e) {
-      setBridgeOnline(false);
-      wa.notify('Printer search nahi hua', e.message);
-    }
-    setScanning(false);
-  };
-
-  const handleAddFound = async (item, key) => {
-    setAddingKey(key);
-    try {
-      await addDiscoveredPrinter(clientId, item, printers);
-      wa.notify('✓ Printer add ho gaya', `"${item.name}" ab aapka default printer hai. "Test" dabake ek slip nikal ke check kar lein.`);
-    } catch (e) {
-      wa.notify('Add nahi hua', e.message);
-    }
-    setAddingKey('');
-  };
-
-  const handleDownloadBridge = () => {
-    if (Platform.OS === 'web') window.open(PRINT_BRIDGE_URL, '_blank');
-    else wa.notify('Computer se kholein', 'Print Bridge sirf Windows laptop/desktop par install hota hai. Dashboard ko computer ke browser me kholein.');
-  };
-
-  useEffect(() => {
-    if (bridgeOnline !== false) return;
-    const t = setInterval(async () => {
-      if (await checkBridge()) setBridgeOnline(true);
-    }, 4000);
-    return () => clearInterval(t);
-  }, [bridgeOnline]);
 
   if (loading) {
     return (
@@ -1262,314 +1161,253 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
     </View>
   );
 
-    /* ── Mile hue printers ── */
-  const renderFoundPrinters = () => {
-    if (!found) return null;
-    const rows = [
-      ...found.usb.map((p) => ({
-        key: `u:${p.name}`,
-        label: 'USB',
-        name: p.name,
-        sub: p.kind === 'usb' ? 'USB se juda hua' : 'Is computer me installed',
-        item: { type: 'usb', name: p.name },
-      })),
-      ...found.network.map((p) => ({
-        key: `n:${p.ip}`,
-        label: 'WIFI',
-        name: p.name,
-        sub: `WiFi · ${p.ip}`,
-        item: { type: 'network', name: p.name, ip: p.ip, port: p.port },
-      })),
-    ];
-
-    return (
-      <View style={{ marginTop: 14 }}>
-        <Text style={styles.fieldLabel}>Mile hue printers: jo chahiye use "Add" karein</Text>
-        {rows.length === 0 ? (
-          <Text style={styles.errText}>
-            Koi printer nahi mila. Printer ON hai aur is computer ke same WiFi / network par hai? USB printer ho to
-            uska driver install hona chahiye.
-          </Text>
-        ) : (
-          rows.map((r) => {
-            const added = isDiscoveredAdded(r.item, printers);
-            return (
-              <View key={r.key} style={styles.inboxSenderRow}>
-                <View style={styles.inboxSenderLeft}>
-                  <View style={styles.inboxVendorBadge}>
-                    <Text style={styles.inboxVendorBadgeText}>{r.label}</Text>
-                  </View>
-                  <View style={{ marginLeft: 8, flex: 1 }}>
-                    <Text style={styles.inboxSenderNum} numberOfLines={1}>{r.name}</Text>
-                    <Text style={styles.inboxSenderDate} numberOfLines={1}>{r.sub}</Text>
-                  </View>
-                </View>
-                {added ? (
-                  <Text style={[styles.printerMiniText, { color: '#16a34a' }]}>✓ Added</Text>
-                ) : (
-                  <TouchableOpacity
-                    style={[styles.printerMiniBtn, { backgroundColor: '#16a34a', borderColor: '#16a34a' }]}
-                    onPress={() => handleAddFound(r.item, r.key)}
-                    disabled={!!addingKey}
-                  >
-                    {addingKey === r.key
-                      ? <ActivityIndicator size="small" color="#fff" />
-                      : <Text style={[styles.printerMiniText, { color: '#fff' }]}>Add</Text>}
-                  </TouchableOpacity>
-                )}
-              </View>
-            );
-          })
-        )}
-      </View>
-    );
+  /* ── Printer Bridge helpers & card ── */
+  const handleSelectPrinter = async (printerName) => {
+    await selectPrinter(printerName);
   };
 
-  /* ── Printers card ── */
-  const renderPrinters = () => {
-    const f = printerForm;
-    const setF = (patch) => setPrinterForm((p) => ({ ...p, ...patch }));
+  const handleTestPrint = async () => {
+    if (!bridgeConnected) return;
+    setTestingPrint(true);
+    try {
+      await testPrint(selectedPrinter);
+      wa.notify('✓ Test Print Bheja Gaya', `Receipt "${selectedPrinter || 'Default Printer'}" par bhej diya gaya hai.`);
+    } catch (e) {
+      wa.notify('Test Print Failed', e.message);
+    }
+    setTestingPrint(false);
+  };
 
-    return (
+  const handleAddWifiPrinter = async (wp) => {
+    setAddingWifiIp(wp.ip);
+    try {
+      const res = await addWifiPrinter({ ip: wp.ip, port: wp.port, name: wp.name });
+      if (res?.added && res.printerName) {
+        await selectPrinter(res.printerName);
+        wa.notify('✓ WiFi Printer Connected', `"${res.printerName}" add ho kar default set ho gaya hai.`);
+      } else if (res?.openedSettings) {
+        wa.notify('Windows Settings Khuli Hai', res.message || 'Windows Printers settings mein Add device click karein, fir yahan Scan dabayein.');
+      }
+    } catch (e) {
+      wa.notify('Connect nahi hua', e.message);
+    }
+    setAddingWifiIp('');
+  };
+
+  const printerBadgeInfo = (type) => {
+    if (type === 'usb') return { label: 'USB', icon: 'hardware-chip-outline', bg: '#dbeafe', fg: '#1d4ed8' };
+    if (type === 'wifi') return { label: 'WiFi / Network', icon: 'wifi-outline', bg: '#dcfce7', fg: '#15803d' };
+    if (type === 'bluetooth') return { label: 'Bluetooth', icon: 'bluetooth-outline', bg: '#ede9fe', fg: '#6d28d9' };
+    if (type === 'virtual') return { label: 'Virtual', icon: 'document-outline', bg: '#f1f5f9', fg: '#64748b' };
+    return { label: 'Printer', icon: 'print-outline', bg: '#f1f5f9', fg: '#334155' };
+  };
+
+  const handleOpenBridgeDownload = () => {
+    downloadPrintBridgeExe();
+  };
+
+  const renderPrinterCard = () => (
+    <>
+      <Text style={[styles.sectionLabel, { marginTop: 8 }]}>PRINTER SETUP</Text>
       <View style={styles.card}>
         <View style={styles.cardHeader}>
           <View style={[styles.cardIconWrap, { backgroundColor: '#eff6ff' }]}>
-            <Ionicons name="print-outline" size={18} color="#3b82f6" />
+            <Ionicons name="print-outline" size={18} color="#2563eb" />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.cardTitle}>Printers</Text>
-            <Text style={styles.cardSubtitle}>
-              WiFi ya USB printer jodein. Koi printer nahi jodenge to pehle ki tarah browser se print hoga
+            <Text style={styles.cardTitle}>Auto Printer & Silent Print</Text>
+            <Text style={styles.cardSubtitle}>USB aur same-network WiFi printers auto-detect hote hain</Text>
+          </View>
+          <View style={[styles.waPill, bridgeConnected ? styles.waPillOk : styles.waPillBad, { marginBottom: 0 }]}>
+            <Ionicons
+              name={bridgeConnected ? 'checkmark-circle' : 'alert-circle'}
+              size={13}
+              color={bridgeConnected ? '#16a34a' : '#dc2626'}
+            />
+            <Text style={[styles.waPillText, { color: bridgeConnected ? '#15803d' : '#dc2626' }]}>
+              {bridgeConnected ? 'Bridge Active' : 'Bridge Offline'}
             </Text>
           </View>
         </View>
 
         <View style={styles.divider} />
 
-        <View style={styles.bridgeRow}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
-            <View style={[styles.bridgeDot, { backgroundColor: bridgeOnline === null ? '#94a3b8' : bridgeOnline ? '#16a34a' : '#ef4444' }]} />
-            <Text style={styles.kvKey}>
-              Print Bridge: {bridgeOnline === null ? 'check ho raha hai…' : bridgeOnline ? 'Online' : 'Offline'}
-            </Text>
-          </View>
-          <TouchableOpacity onPress={refreshBridge}>
-            <Text style={styles.qrEditText}>Dobara check</Text>
-          </TouchableOpacity>
-        </View>
-
-        {bridgeOnline === false ? (
-          <View style={styles.warnBox}>
-            <Ionicons name="warning-outline" size={14} color="#b45309" style={{ marginTop: 1 }} />
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.warnText, { flex: 0 }]}>
-                WiFi / USB (direct) printer ke liye is computer par "Print Bridge" chahiye. Download karke file par
-                double-click karein. Install hote hi ye status apne aap "Online" ho jayega.
+        {!bridgeConnected ? (
+          <View>
+            <View style={styles.warnBox}>
+              <Ionicons name="information-circle-outline" size={15} color="#b45309" style={{ marginTop: 1 }} />
+              <Text style={styles.warnText}>
+                Silent print (bina preview) aur auto printer detection ke liye neeche se "migme-print-bridge.exe"
+                download karke sirf ek baar double-click karein. Wo apne aap install ho kar background mein start ho
+                jayega.
               </Text>
-              <TouchableOpacity style={[styles.btn, styles.btnPrimary, { marginTop: 10 }]} onPress={handleDownloadBridge}>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
+              <TouchableOpacity
+                style={[styles.btn, styles.btnGreen, { flex: 1, minWidth: 180 }]}
+                onPress={handleOpenBridgeDownload}
+              >
                 <Ionicons name="download-outline" size={15} color="#fff" style={{ marginRight: 6 }} />
-                <Text style={styles.btnText}>Print Bridge Download Karein</Text>
-              </TouchableOpacity>
-              <Text style={[styles.warnText, { flex: 0, marginTop: 8 }]}>
-                Browser "Keep" puche to Keep karein. "Windows protected your PC" aaye to "More info" dabakar "Run anyway" karein.
-              </Text>
-            </View>
-          </View>
-        ) : null}
-
-        {printers.length === 0 ? (
-          <View style={styles.inboxEmptyBox}>
-            <Ionicons name="print-outline" size={22} color="#94a3b8" />
-            <Text style={styles.inboxEmptyText}>Abhi koi printer add nahi hai</Text>
-          </View>
-        ) : (
-          printers.map((p) => (
-            <View key={p.id} style={styles.inboxSenderRow}>
-              <View style={styles.inboxSenderLeft}>
-                <View style={styles.inboxVendorBadge}>
-                  <Text style={styles.inboxVendorBadgeText}>{PRINTER_MODE_LABEL[p.mode] || p.mode}</Text>
-                </View>
-                <View style={{ marginLeft: 8, flex: 1 }}>
-                  <Text style={styles.inboxSenderNum} numberOfLines={1}>
-                    {p.name}{p.isDefault ? '  ★ default' : ''}
-                  </Text>
-                  <Text style={styles.inboxSenderDate} numberOfLines={1}>
-                    {p.mode === 'network' ? `${p.ip}:${p.port || 9100}` : p.mode === 'usb_silent' ? p.systemPrinterName : 'Browser print'}
-                    {p.outletId ? ` · ${p.outletId}` : ''}
-                  </Text>
-                </View>
-              </View>
-              <View style={styles.printerBtns}>
-                {p.mode !== 'browser' ? (
-                  <TouchableOpacity style={styles.printerMiniBtn} onPress={() => handleTestPrinter(p)} disabled={testingId === p.id}>
-                    {testingId === p.id
-                      ? <ActivityIndicator size="small" color="#475569" />
-                      : <Text style={styles.printerMiniText}>Test</Text>}
-                  </TouchableOpacity>
-                ) : null}
-                <TouchableOpacity style={styles.printerMiniBtn} onPress={() => openPrinterForm(p)}>
-                  <Text style={styles.printerMiniText}>Edit</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.inboxSenderRemoveBtn} onPress={() => handleDeletePrinter(p)}>
-                  <Ionicons name="trash-outline" size={15} color="#ef4444" />
-                </TouchableOpacity>
-              </View>
-            </View>
-          ))
-        )}
-
-        {f ? (
-          <View style={{ marginTop: 14 }}>
-            <Text style={[styles.fieldLabel, { fontSize: 12 }]}>{f.id ? 'Printer edit karein' : 'Naya printer'}</Text>
-
-            <Text style={styles.fieldLabel}>Printer ka naam</Text>
-            <TextInput
-              style={[styles.fieldInput, { marginBottom: 12 }]}
-              value={f.name}
-              onChangeText={(v) => setF({ name: v })}
-              placeholder="Jaise: Counter printer"
-              placeholderTextColor="#c7d0dc"
-            />
-
-            <Text style={styles.fieldLabel}>Printer ka type</Text>
-            <View style={[styles.chipWrap, { marginBottom: 6 }]}>
-              {PRINTER_MODES.map((m) => {
-                const on = f.mode === m.key;
-                return (
-                  <TouchableOpacity key={m.key} style={[styles.vChip, on && styles.vChipOn]} onPress={() => { setF({ mode: m.key }); setSysOpen(false); }}>
-                    <Text style={[styles.vChipText, on && styles.vChipTextOn]}>{m.label}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            {f.mode === 'network' ? (
-              <>
-                <Text style={styles.fieldLabel}>Printer ka IP address aur port</Text>
-                <View style={[styles.inboxInputRow, { marginBottom: 12 }]}>
-                  <TextInput
-                    style={[styles.fieldInput, { flex: 1 }]}
-                    value={f.ip}
-                    onChangeText={(v) => setF({ ip: v.replace(/[^0-9.]/g, '') })}
-                    placeholder="192.168.1.50"
-                    placeholderTextColor="#c7d0dc"
-                    keyboardType="decimal-pad"
-                    autoCorrect={false}
-                  />
-                  <TextInput
-                    style={[styles.fieldInput, { width: 90 }]}
-                    value={f.port}
-                    onChangeText={(v) => setF({ port: v.replace(/[^0-9]/g, '').slice(0, 5) })}
-                    placeholder="9100"
-                    placeholderTextColor="#c7d0dc"
-                    keyboardType="number-pad"
-                  />
-                </View>
-              </>
-            ) : null}
-
-            {f.mode === 'usb_silent' ? (
-              <>
-                <Text style={styles.fieldLabel}>Is computer me installed printer</Text>
-                <TouchableOpacity
-                  style={[styles.vendorSelect, { marginBottom: 8 }, sysOpen && styles.vendorSelectOpen]}
-                  onPress={async () => { const open = !sysOpen; setSysOpen(open); if (open) await loadSystemPrinters(); }}
-                  activeOpacity={0.7}
-                >
-                  <Text style={[styles.vendorSelectText, !f.systemPrinterName && { color: '#94a3b8' }]} numberOfLines={1}>
-                    {f.systemPrinterName || 'Printer chuniye'}
-                  </Text>
-                  <Ionicons name={sysOpen ? 'chevron-up' : 'chevron-down'} size={16} color="#64748b" />
-                </TouchableOpacity>
-                {sysOpen ? (
-                  <View style={[styles.vendorList, { marginBottom: 12 }]}>
-                    {systemPrinters.length === 0 ? (
-                      <Text style={styles.errText}>Koi printer nahi mila. Print Bridge chal raha hai?</Text>
-                    ) : (
-                      systemPrinters.map((sp) => {
-                        const on = sp.name === f.systemPrinterName;
-                        return (
-                          <TouchableOpacity
-                            key={sp.name}
-                            style={[styles.vendorOption, on && styles.vendorOptionActive]}
-                            onPress={() => { setF({ systemPrinterName: sp.name }); setSysOpen(false); }}
-                          >
-                            <Text style={[styles.vendorOptionText, on && styles.vendorOptionTextActive]}>{sp.name}</Text>
-                            {on ? <Ionicons name="checkmark" size={16} color="#1d4ed8" /> : null}
-                          </TouchableOpacity>
-                        );
-                      })
-                    )}
-                  </View>
-                ) : null}
-              </>
-            ) : null}
-
-            <Text style={styles.fieldLabel}>Outlet / Station (optional)</Text>
-            <TextInput
-              style={[styles.fieldInput, { marginBottom: 6 }]}
-              value={f.outletId}
-              onChangeText={(v) => setF({ outletId: v })}
-              placeholder="Khali = sab orders ke liye"
-              placeholderTextColor="#c7d0dc"
-            />
-
-            <View style={styles.switchRow}>
-              <Text style={styles.switchLabel}>Default printer</Text>
-              <Switch value={!!f.isDefault} onValueChange={(v) => setF({ isDefault: v })} trackColor={{ true: '#16a34a', false: '#e2e8f0' }} />
-            </View>
-            {f.mode !== 'browser' ? (
-              <View style={styles.switchRow}>
-                <Text style={styles.switchLabel}>Printer na mile to browser print chalayein</Text>
-                <Switch value={f.fallbackToBrowser !== false} onValueChange={(v) => setF({ fallbackToBrowser: v })} trackColor={{ true: '#16a34a', false: '#e2e8f0' }} />
-              </View>
-            ) : null}
-
-            <View style={styles.paymentBtnRow}>
-              <TouchableOpacity style={[styles.btn, styles.btnOutline, { flex: 1 }]} onPress={() => setPrinterForm(null)}>
-                <Text style={styles.btnOutlineText}>Cancel</Text>
+                <Text style={styles.btnText}>Download Print Bridge (.exe)</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={[styles.btn, styles.btnGreen, { flex: 2 }, printerSaving && styles.btnDisabled]}
-                onPress={handleSavePrinter}
-                disabled={printerSaving}
+                style={[styles.btn, styles.btnPrimary, { flex: 1, minWidth: 180, marginTop: 0 }]}
+                onPress={reconnectBridge}
               >
-                {printerSaving
-                  ? <ActivityIndicator size="small" color="#fff" />
-                  : <><Ionicons name="save-outline" size={15} color="#fff" style={{ marginRight: 6 }} /><Text style={styles.btnText}>Save Printer</Text></>}
+                <Ionicons name="refresh-outline" size={15} color="#fff" style={{ marginRight: 6 }} />
+                <Text style={styles.btnText}>Dobara Connect Check Karein</Text>
               </TouchableOpacity>
             </View>
           </View>
         ) : (
-          <>
+          <View>
+            <View style={styles.printerActiveBar}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.printerActiveLabel}>ACTIVE DEFAULT PRINTER</Text>
+                <Text style={styles.printerActiveName} numberOfLines={1}>
+                  {selectedPrinter || 'Koi printer select nahi hai'}
+                </Text>
+              </View>
+              <View style={styles.printerActionBtns}>
+                <TouchableOpacity
+                  style={styles.printerScanBtn}
+                  onPress={() => fetchPrinters({ scanNetwork: true })}
+                  disabled={loadingPrinters}
+                >
+                  {loadingPrinters ? (
+                    <ActivityIndicator size="small" color="#2563eb" />
+                  ) : (
+                    <>
+                      <Ionicons name="scan-outline" size={14} color="#2563eb" />
+                      <Text style={styles.printerScanBtnText}>Scan</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.printerTestBtn, (!selectedPrinter || testingPrint) && styles.btnDisabled]}
+                  onPress={handleTestPrint}
+                  disabled={!selectedPrinter || testingPrint}
+                >
+                  {testingPrint ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <>
+                      <Ionicons name="print-outline" size={14} color="#fff" />
+                      <Text style={styles.printerTestBtnText}>Test Print</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            {bridgeError ? <Text style={[styles.errText, { marginBottom: 10 }]}>{bridgeError}</Text> : null}
+
+            <Text style={[styles.fieldLabel, { marginTop: 4 }]}>
+              Connected Printers ({detectedPrinters.length})
+            </Text>
+
+            {loadingPrinters && detectedPrinters.length === 0 ? (
+              <View style={styles.printerEmptyBox}>
+                <ActivityIndicator size="small" color="#2563eb" />
+                <Text style={styles.printerEmptyText}>USB aur WiFi printers search ho rahe hain...</Text>
+              </View>
+            ) : detectedPrinters.length === 0 ? (
+              <View style={styles.printerEmptyBox}>
+                <Ionicons name="print-outline" size={24} color="#94a3b8" />
+                <Text style={styles.printerEmptyText}>Koi installed printer nahi mila</Text>
+              </View>
+            ) : (
+              <View style={{ marginBottom: 10 }}>
+                {detectedPrinters.map((p) => {
+                  const isSelected = selectedPrinter === p.name;
+                  const meta = printerBadgeInfo(p.connectionType);
+                  return (
+                    <TouchableOpacity
+                      key={p.name}
+                      style={[styles.printerRow, isSelected && styles.printerRowSelected]}
+                      onPress={() => handleSelectPrinter(p.name)}
+                      activeOpacity={0.75}
+                    >
+                      <View style={[styles.printerTypeIcon, { backgroundColor: meta.bg }]}>
+                        <Ionicons name={meta.icon} size={17} color={meta.fg} />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <Text style={styles.printerName} numberOfLines={1}>{p.name}</Text>
+                          <View style={[styles.printerBadge, { backgroundColor: meta.bg }]}>
+                            <Text style={[styles.printerBadgeText, { color: meta.fg }]}>{meta.label}</Text>
+                          </View>
+                          {p.offline ? (
+                            <View style={[styles.printerBadge, { backgroundColor: '#fef2f2' }]}>
+                              <Text style={[styles.printerBadgeText, { color: '#dc2626' }]}>Offline</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={styles.printerMeta} numberOfLines={1}>
+                          {p.ip ? `IP: ${p.ip}` : `Port: ${p.port || 'Local'}`}
+                          {p.isWindowsDefault ? ' • Windows Default' : ''}
+                        </Text>
+                      </View>
+                      <View style={[styles.printerRadio, isSelected && styles.printerRadioActive]}>
+                        {isSelected ? <Ionicons name="checkmark" size={13} color="#fff" /> : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            )}
+
+            {discoveredWifiPrinters.length > 0 ? (
+              <View style={{ marginTop: 6, marginBottom: 10 }}>
+                <Text style={styles.fieldLabel}>
+                  Same Network par Mile WiFi Printers ({discoveredWifiPrinters.length})
+                </Text>
+                {discoveredWifiPrinters.map((wp) => (
+                  <View key={`${wp.ip}:${wp.port}`} style={styles.printerRow}>
+                    <View style={[styles.printerTypeIcon, { backgroundColor: '#dcfce7' }]}>
+                      <Ionicons name="wifi-outline" size={17} color="#15803d" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.printerName} numberOfLines={1}>{wp.name}</Text>
+                      <Text style={styles.printerMeta}>IP: {wp.ip} • {wp.protocol}</Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.printerConnectBtn}
+                      onPress={() => handleAddWifiPrinter(wp)}
+                      disabled={addingWifiIp === wp.ip}
+                    >
+                      {addingWifiIp === wp.ip ? (
+                        <ActivityIndicator size="small" color="#fff" />
+                      ) : (
+                        <Text style={styles.printerConnectBtnText}>Connect</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+
+            <View style={[styles.hintBox, { marginBottom: 0, marginTop: 4 }]}>
+              <Ionicons name="shield-checkmark-outline" size={14} color="#16a34a" style={{ marginTop: 1 }} />
+              <Text style={styles.hintText}>
+                Jo printer aap yahan select karenge wahi aapka default printer rahega (badal bhi sakte hain). Dashboard
+                par Print dabate hi bina preview ke seedha isi printer par exact HTML receipt design print hoga.
+              </Text>
+            </View>
+
             <TouchableOpacity
-              style={[styles.btn, styles.btnPrimary, { marginTop: 12 }, scanning && styles.btnDisabled]}
-              onPress={handleScanPrinters}
-              disabled={scanning}
+              style={[styles.btn, styles.btnOutline, { marginTop: 10 }]}
+              onPress={() => openWindowsPrinters().catch(() => {})}
             >
-              {scanning ? (
-                <>
-                  <ActivityIndicator size="small" color="#fff" />
-                  <Text style={[styles.btnText, { marginLeft: 8 }]}>Printers dhundh rahe hain…</Text>
-                </>
-              ) : (
-                <>
-                  <Ionicons name="search-outline" size={15} color="#fff" style={{ marginRight: 6 }} />
-                  <Text style={styles.btnText}>Printers Dhundhein</Text>
-                </>
-              )}
+              <Ionicons name="settings-outline" size={14} color="#64748b" style={{ marginRight: 6 }} />
+              <Text style={styles.btnOutlineText}>Windows Printers Settings Kholein</Text>
             </TouchableOpacity>
-
-            {renderFoundPrinters()}
-
-            <TouchableOpacity onPress={() => openPrinterForm(null)} style={{ alignSelf: 'center', marginTop: 14 }}>
-              <Text style={styles.qrEditText}>Printer nahi mila? Manually add karein</Text>
-            </TouchableOpacity>
-          </>
+          </View>
         )}
       </View>
-    );
-  };
+    </>
+  );
 
   return (
     <View style={styles.container}>
@@ -1644,8 +1482,8 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
           </>
         ) : null}
 
-        <Text style={[styles.sectionLabel, { marginTop: 8 }]}>PRINTERS</Text>
-        {renderPrinters()}
+        {/* ── Printer Setup (Web only) ── */}
+        {Platform.OS === 'web' ? renderPrinterCard() : null}
 
         {/* ── Notification Sound ── */}
         <Text style={[styles.sectionLabel, { marginTop: 8 }]}>NOTIFICATIONS</Text>
@@ -1927,16 +1765,6 @@ const styles = StyleSheet.create({
   soundGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   soundGridWide: {},
 
-  // ── Printers ──
-  bridgeRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
-  bridgeDot: { width: 8, height: 8, borderRadius: 4, marginRight: 7 },
-  printerBtns: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  printerMiniBtn: {
-    minWidth: 44, alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6,
-    borderRadius: 6, borderWidth: 1, borderColor: '#e2e8f0', backgroundColor: '#f8fafc',
-  },
-  printerMiniText: { fontSize: 11, fontWeight: '700', color: '#475569' },
-
   soundTile: {
     flex: 1, minWidth: 120, alignItems: 'center',
     paddingVertical: 16, paddingHorizontal: 8,
@@ -1953,4 +1781,54 @@ const styles = StyleSheet.create({
     width: 18, height: 18, borderRadius: 9,
     backgroundColor: '#f59e0b', justifyContent: 'center', alignItems: 'center',
   },
+
+  // ── Printer Setup ──
+  printerActiveBar: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
+    backgroundColor: '#f8fafc', borderRadius: 10, borderWidth: 1, borderColor: '#e2e8f0',
+    padding: 12, marginBottom: 14,
+  },
+  printerActiveLabel: { fontSize: 10, fontWeight: '700', color: '#64748b', letterSpacing: 0.6 },
+  printerActiveName: { fontSize: 13.5, fontWeight: '700', color: '#0f172a', marginTop: 2 },
+  printerActionBtns: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  printerScanBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 5,
+    paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
+    backgroundColor: '#eff6ff', borderWidth: 1, borderColor: '#bfdbfe',
+  },
+  printerScanBtnText: { fontSize: 12, fontWeight: '700', color: '#2563eb' },
+  printerTestBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 5,
+    paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
+    backgroundColor: '#16a34a',
+  },
+  printerTestBtnText: { fontSize: 12, fontWeight: '700', color: '#fff' },
+  printerEmptyBox: { alignItems: 'center', paddingVertical: 20, gap: 6 },
+  printerEmptyText: { fontSize: 12, color: '#94a3b8' },
+  printerRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    padding: 12, borderRadius: 10, borderWidth: 1.5, borderColor: '#e2e8f0',
+    backgroundColor: '#f8fafc', marginBottom: 8,
+  },
+  printerRowSelected: {
+    backgroundColor: '#f0fdf4', borderColor: '#16a34a',
+  },
+  printerTypeIcon: {
+    width: 36, height: 36, borderRadius: 9, alignItems: 'center', justifyContent: 'center',
+  },
+  printerName: { fontSize: 13, fontWeight: '700', color: '#0f172a', flexShrink: 1 },
+  printerBadge: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  printerBadgeText: { fontSize: 10, fontWeight: '700' },
+  printerMeta: { fontSize: 11, color: '#64748b', marginTop: 2 },
+  printerRadio: {
+    width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: '#cbd5e1',
+    alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff',
+  },
+  printerRadioActive: {
+    borderColor: '#16a34a', backgroundColor: '#16a34a',
+  },
+  printerConnectBtn: {
+    backgroundColor: '#2563eb', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7,
+  },
+  printerConnectBtnText: { fontSize: 12, fontWeight: '700', color: '#fff' },
 });
