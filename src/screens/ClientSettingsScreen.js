@@ -1237,7 +1237,7 @@ export default function ClientSettingsScreen({ clientId, clientEmail, onNavigate
             <View style={styles.warnBox}>
               <Ionicons name="information-circle-outline" size={15} color="#b45309" style={{ marginTop: 1 }} />
               <Text style={styles.warnText}>
-                Silent print (bina preview) aur auto printer detection ke liye neeche se "migme-print-bridge.exe"
+                Silent print (bina preview) aur auto printer detection ke liye neeche se "retro-print-bridge.exe"
                 download karke sirf ek baar double-click karein. Wo apne aap install ho kar background mein start ho
                 jayega.
               </Text>
