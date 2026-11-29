@@ -4,15 +4,12 @@ import {
   SafeAreaView, Modal, Platform, Alert, Dimensions, ScrollView, Animated,
   useWindowDimensions,
 } from 'react-native';
-import { collection, onSnapshot, query, where, updateDoc, doc, getDoc, increment } from 'firebase/firestore';
+import { collection, onSnapshot, query, where, updateDoc, doc, getDoc } from 'firebase/firestore';
 import { Ionicons } from '@expo/vector-icons';
 import { Audio } from 'expo-av';
 import { db } from '../firebaseConfig';
-import { subscribePrinters } from '../services/PrinterStore';
-import { printOrder, pickPrinterForOrder } from '../services/PrintService';
-import { formatOrderReceipt } from '../services/PrintFormatter';
-import PrintPreviewModal from '../components/PrintPreviewModal'; 
-import { notifyOrderPrinted, notify } from '../services/Whatsappapi'; 
+import { notifyOrderPrinted } from '../services/Whatsappapi';
+import { usePrintBridge } from '../services/usePrintBridge';
 
 const SOUND_OPTIONS = [
   { name: 'Classic Bell', url: 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3' },
@@ -23,7 +20,6 @@ const SOUND_OPTIONS = [
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100];
 const TODAY_FILTER_KEY = 'dashboard_today_only';
-const BRIDGE_PREVIEW = false;
 const AUTO_PRINT_KEY = 'dashboard_auto_print';
 const AUTO_PRINT_DELAY_MS = 10000; // order aane ke 10 sec baad print (11000/12000 bhi kar sakte ho)
 const AUTO_PRINT_GAP_MS = 3000;    // do orders ek saath aaye to unke beech ka gap
@@ -31,15 +27,10 @@ const AUTO_PRINT_GAP_MS = 3000;    // do orders ek saath aaye to unke beech ka g
 // ─────────────────────────────────────────────────────────────────────────────
 // Responsive breakpoint — below this width we switch the table's column
 // sizing from flex-ratios to FIXED pixel widths and wrap the whole table
-// (header + rows) in a horizontal ScrollView. This keeps the exact same
-// row/column design as desktop — nothing is redesigned — it just becomes
-// side-scrollable instead of squeezing/overlapping on narrow screens.
+// (header + rows) in a horizontal ScrollView.
 // ─────────────────────────────────────────────────────────────────────────────
 const MOBILE_BREAKPOINT = 700;
 
-// Fixed pixel widths used ONLY when isMobile is true. Chosen to mirror the
-// original flex ratios (0.8 / 1.1 / 1.0 / 0.8 / 1.2 / 1.2 / 0.9 / 1.2) at a
-// comfortable reading size — same proportions, just non-compressible.
 const COL_W = {
   expand:  36,
   status:  90,
@@ -53,14 +44,8 @@ const COL_W = {
 };
 const TABLE_WIDTH =
   COL_W.expand + COL_W.status + COL_W.orderNo + COL_W.date + COL_W.time +
-  COL_W.vendor + COL_W.train + COL_W.payment + COL_W.actions + 24; // +row padding
+  COL_W.vendor + COL_W.train + COL_W.payment + COL_W.actions + 24;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ✅ FIX: Statuses that should be visible on the dashboard.
-// Previously only 'Active' was shown — COD orders saved with status 'Confirmed'
-// (from vendor postProcess) were silently hidden. Now both are shown.
-// 'Completed' and 'Cancelled' remain hidden as intended.
-// ─────────────────────────────────────────────────────────────────────────────
 const VISIBLE_STATUSES = ['Active', 'Confirmed', 'confirmed', 'Confirm', 'confirm'];
 const OUTLET_KEY = 'dashboard_outlet';
 const BACKLOG_DELAY_MS = 1500; // auto-print ON hone par purane orders ka delay
@@ -72,11 +57,6 @@ const toDateStr = (v) => {
   } catch { return ''; }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Dashboard-table-only display helper. This never touches the actual value
-// used for printing/searching/updating — it only shortens what's rendered
-// in the ORDER NO. column so long order numbers don't blow out the row.
-// ─────────────────────────────────────────────────────────────────────────────
 const MAX_ORDER_NO_DISPLAY_LEN = 10;
 const formatOrderNoForDisplay = (orderNo) => {
   if (orderNo === null || orderNo === undefined) return orderNo;
@@ -86,12 +66,6 @@ const formatOrderNoForDisplay = (orderNo) => {
     : str;
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ✅ FIX: TRAIN column display helper. trainInfo may be stored as
-// "Name/Number" or "Number/Name" (e.g. "Adi Shatabdi Exp/ 12009"). We only
-// want the numeric train number shown in the table — not the train name.
-// This never touches the underlying trainInfo value used elsewhere.
-// ─────────────────────────────────────────────────────────────────────────────
 const extractTrainNo = (trainInfo) => {
   if (!trainInfo) return 'N/A';
   const match = String(trainInfo).match(/\d{3,5}/);
@@ -163,15 +137,11 @@ const PaginationBar = ({ currentPage, totalItems, itemsPerPage, onPageChange, on
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Expandable Order Row — SAME layout/design as before on desktop.
-// On mobile, the expanded detail area now uses a tabbed accordion
-// (Items / Customer / Billing) instead of stacking all three sections
-// vertically — only the active tab's content renders, so the card no
-// longer grows very tall when expanded. Desktop is untouched.
+// Expandable Order Row
 // ─────────────────────────────────────────────────────────────────────────────
 const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) => {
   const [expanded, setExpanded] = useState(false);
-  const [mobileTab, setMobileTab] = useState('items'); // 'items' | 'customer' | 'billing'
+  const [mobileTab, setMobileTab] = useState('items');
   const STORAGE_KEY = 'viewedOrders';
   const getViewedSet = () => {
     try { return new Set(JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')); }
@@ -184,14 +154,8 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
 
   const isCancelled = item.status === 'Cancelled';
   const isCompleted = item.status === 'Completed';
-  // ✅ FIX: Detect all Confirmed variants for badge colour
   const isConfirmed = ['Confirmed', 'confirmed', 'Confirm', 'confirm'].includes(item.status);
 
-  // Status badge colours:
-  // Cancelled  → red
-  // Completed  → green
-  // Confirmed  → blue   ← NEW: distinguishable from Active at a glance
-  // Active/etc → amber  (default)
   const badgeBg     = isCancelled ? '#fef2f2'
                     : isCompleted ? '#f0fdf4'
                     : isConfirmed ? '#eff6ff'
@@ -323,17 +287,10 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
           </View>
 
           <View style={{ position: 'relative' }}>
-            <TouchableOpacity
-              style={[styles.printBtn, item.printStatus === 'failed' && { backgroundColor: '#dc2626' }]}
-              onPress={() => onPrint(item)}
-            >
+            <TouchableOpacity style={styles.printBtn} onPress={() => onPrint(item)}>
               <Ionicons name="print-outline" size={16} color="#ffffff" />
             </TouchableOpacity>
-            {item.printStatus === 'failed' ? (
-              <View style={[styles.tickBadge, { backgroundColor: '#dc2626' }]}>
-                <Ionicons name="close" size={8} color="#fff" />
-              </View>
-            ) : isPrinted && (
+            {isPrinted && (
               <View style={styles.tickBadge}>
                 <Ionicons name="checkmark" size={8} color="#fff" />
               </View>
@@ -346,7 +303,6 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
         <View style={[styles.expandedContent, isMobile && { width: TABLE_WIDTH }]}>
           {isMobile ? (
             <>
-              {/* ── Mobile tab switcher — keeps expanded card short ── */}
               <View style={styles.mobileTabBar}>
                 {MOBILE_TABS.map(tab => (
                   <TouchableOpacity
@@ -366,7 +322,6 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
                 ))}
               </View>
 
-              {/* ── Only the active tab's content renders ── */}
               {mobileTab === 'items' && (
                 <View style={styles.expandSectionLeft}>
                   <View style={styles.miniTableHeader}>
@@ -440,7 +395,6 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
               )}
             </>
           ) : (
-            // ── Desktop: unchanged, exactly as before ──
             <View style={styles.expandedLayout}>
               {/* LEFT — Items */}
               <View style={styles.expandSectionLeft}>
@@ -575,9 +529,11 @@ export default function DashboardScreen({ clientId }) {
   const [loading, setLoading]         = useState(true);
   const [printedOrders, setPrintedOrders] = useState(new Set());
   const [alertSound, setAlertSound]   = useState(SOUND_OPTIONS[0].url);
-  const [printers, setPrinters]     = useState([]);
-  const [clientInfo, setClientInfo] = useState({});
-  const [preview, setPreview]       = useState(null); // { order, printer, receipt, printing }
+  const {
+    isConnected: bridgeConnected,
+    selectedPrinter,
+    printHtml: printViaBridge,
+  } = usePrintBridge({ autoScanNetwork: false });
 
   const { width: screenWidth } = useWindowDimensions();
   const isMobile = screenWidth < MOBILE_BREAKPOINT;
@@ -589,27 +545,26 @@ export default function DashboardScreen({ clientId }) {
   });
 
   // ── Auto-print toggle — localStorage me persist ──
-const [autoPrint, setAutoPrint] = useState(() => {
-  try { return localStorage.getItem(AUTO_PRINT_KEY) === 'true'; }
-  catch { return false; }
-});
+  const [autoPrint, setAutoPrint] = useState(() => {
+    try { return localStorage.getItem(AUTO_PRINT_KEY) === 'true'; }
+    catch { return false; }
+  });
 
-// Refs: onSnapshot ka callback purana closure pakadta hai, isliye latest values refs se
-const autoPrintRef   = useRef(autoPrint);
-const ordersRef      = useRef([]);
-const handlePrintRef = useRef(null);
-const autoTimersRef  = useRef({});            // orderId -> timeout
-const autoPrintedRef = useRef(new Set()); // jo order sach me auto-print ho chuke
-const [selectedOutlet, setSelectedOutlet] = useState(() => {
-  try { return localStorage.getItem(`${OUTLET_KEY}_${clientId}`) || 'ALL'; }
-  catch { return 'ALL'; }
-});
-const [knownOutlets, setKnownOutlets] = useState({}); // { 'merta-road': 'Merta Road' }
-const selectedOutletRef = useRef(selectedOutlet);
-selectedOutletRef.current = selectedOutlet;
-const printChainRef  = useRef(Promise.resolve()); // orders ek-ek karke print hon
+  const autoPrintRef   = useRef(autoPrint);
+  const ordersRef      = useRef([]);
+  const handlePrintRef = useRef(null);
+  const autoTimersRef  = useRef({});
+  const autoPrintedRef = useRef(new Set());
+  const [selectedOutlet, setSelectedOutlet] = useState(() => {
+    try { return localStorage.getItem(`${OUTLET_KEY}_${clientId}`) || 'ALL'; }
+    catch { return 'ALL'; }
+  });
+  const [knownOutlets, setKnownOutlets] = useState({});
+  const selectedOutletRef = useRef(selectedOutlet);
+  selectedOutletRef.current = selectedOutlet;
+  const printChainRef  = useRef(Promise.resolve());
 
-autoPrintRef.current = autoPrint;
+  autoPrintRef.current = autoPrint;
 
   // ── Pagination ──
   const [currentPage, setCurrentPage]   = useState(1);
@@ -621,12 +576,9 @@ autoPrintRef.current = autoPrint;
   const [dropdownPos, setDropdownPos]               = useState({ x: 0, y: 0, width: 0, height: 0 });
 
   const soundRef    = useRef(null);
-  const isFirstLoad = useRef(true);
-  const printingRef = useRef(new Set()); 
   const [waNotice, setWaNotice] = useState('');
   const waNoticeTimer = useRef(null);
 
-  // ── Toggle today-only and persist ──
   const handleTodayToggle = () => {
     const next = !todayOnly;
     setTodayOnly(next);
@@ -634,75 +586,72 @@ autoPrintRef.current = autoPrint;
     try { localStorage.setItem(TODAY_FILTER_KEY, String(next)); } catch {}
   };
 
-  
-const handleAutoPrintToggle = () => {
-  const next = !autoPrint;
-  setAutoPrint(next);
-  try { localStorage.setItem(AUTO_PRINT_KEY, String(next)); } catch {}
-};
+  const handleAutoPrintToggle = () => {
+    const next = !autoPrint;
+    setAutoPrint(next);
+    try { localStorage.setItem(AUTO_PRINT_KEY, String(next)); } catch {}
+  };
 
-const handleWaSilentToggle = async () => {
-  const next = !waSilent;
-  setWaSilent(next);
+  const handleWaSilentToggle = async () => {
+    const next = !waSilent;
+    setWaSilent(next);
 
-  try {
-    await updateDoc(doc(db, 'clients', clientId), {
-      waSilentOnPrint: next,
-    });
-  } catch (e) {
-    setWaSilent(!next);
-    showWaNotice('Setting save nahi hui: ' + e.message);
-  }
-};
-
-// ── WhatsApp silent mode (Firestore me save hota hai) ──
-const [waSilent, setWaSilent] = useState(false);
-const waSilentRef = useRef(false);
-waSilentRef.current = waSilent;
-
-// Sirf refs use karta hai → snapshot ke purane closure se bhi safe
-const isAutoPrintable = (o) =>
-  VISIBLE_STATUSES.includes(o.status) &&
-  toDateStr(o.deliveryDate) === getTodayStr() &&
-  (selectedOutletRef.current === 'ALL' || outletKeyOf(o) === selectedOutletRef.current);
-
-const scheduleAutoPrint = (orderId, delayMs = AUTO_PRINT_DELAY_MS) => {
-  if (Platform.OS !== 'web') return;
-  if (autoTimersRef.current[orderId] || autoPrintedRef.current.has(orderId)) return;
-
-  autoTimersRef.current[orderId] = setTimeout(() => {
-    delete autoTimersRef.current[orderId];
-    printChainRef.current = printChainRef.current.then(async () => {
-      if (!autoPrintRef.current) return;
-      const latest = ordersRef.current.find(o => o.id === orderId);
-      if (!latest || !isAutoPrintable(latest) || autoPrintedRef.current.has(orderId)) return;
-      autoPrintedRef.current.add(orderId);
-      await handlePrintRef.current?.(latest);
-      await new Promise(r => setTimeout(r, AUTO_PRINT_GAP_MS));
-    }).catch(() => {});
-  }, delayMs);
-};
-
-// Toggle ON / outlet change / first load par chalta hai
-const syncAutoPrint = () => {
-  if (!autoPrintRef.current) {
-    Object.values(autoTimersRef.current).forEach(clearTimeout);
-    autoTimersRef.current = {};
-    return;
-  }
-  Object.keys(autoTimersRef.current).forEach((id) => {
-    const o = ordersRef.current.find(x => x.id === id);
-    if (!o || !isAutoPrintable(o)) {
-      clearTimeout(autoTimersRef.current[id]);
-      delete autoTimersRef.current[id];
+    try {
+      await updateDoc(doc(db, 'clients', clientId), {
+        waSilentOnPrint: next,
+      });
+    } catch (e) {
+      setWaSilent(!next);
+      showWaNotice('Setting save nahi hui: ' + e.message);
     }
-  });
-  ordersRef.current.filter(isAutoPrintable)
-    .forEach(o => scheduleAutoPrint(o.id, BACKLOG_DELAY_MS));
-};
+  };
 
-useEffect(() => { if (!loading) syncAutoPrint(); }, [autoPrint, selectedOutlet, loading]);
-useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeout); }, []);
+  // ── WhatsApp silent mode (Firestore me save hota hai) ──
+  const [waSilent, setWaSilent] = useState(false);
+  const waSilentRef = useRef(false);
+  waSilentRef.current = waSilent;
+
+  const isAutoPrintable = (o) =>
+    VISIBLE_STATUSES.includes(o.status) &&
+    toDateStr(o.deliveryDate) === getTodayStr() &&
+    (selectedOutletRef.current === 'ALL' || outletKeyOf(o) === selectedOutletRef.current);
+
+  const scheduleAutoPrint = (orderId, delayMs = AUTO_PRINT_DELAY_MS) => {
+    if (Platform.OS !== 'web') return;
+    if (autoTimersRef.current[orderId] || autoPrintedRef.current.has(orderId)) return;
+
+    autoTimersRef.current[orderId] = setTimeout(() => {
+      delete autoTimersRef.current[orderId];
+      printChainRef.current = printChainRef.current.then(async () => {
+        if (!autoPrintRef.current) return;
+        const latest = ordersRef.current.find(o => o.id === orderId);
+        if (!latest || !isAutoPrintable(latest) || autoPrintedRef.current.has(orderId)) return;
+        autoPrintedRef.current.add(orderId);
+        await handlePrintRef.current?.(latest);
+        await new Promise(r => setTimeout(r, AUTO_PRINT_GAP_MS));
+      }).catch(() => {});
+    }, delayMs);
+  };
+
+  const syncAutoPrint = () => {
+    if (!autoPrintRef.current) {
+      Object.values(autoTimersRef.current).forEach(clearTimeout);
+      autoTimersRef.current = {};
+      return;
+    }
+    Object.keys(autoTimersRef.current).forEach((id) => {
+      const o = ordersRef.current.find(x => x.id === id);
+      if (!o || !isAutoPrintable(o)) {
+        clearTimeout(autoTimersRef.current[id]);
+        delete autoTimersRef.current[id];
+      }
+    });
+    ordersRef.current.filter(isAutoPrintable)
+      .forEach(o => scheduleAutoPrint(o.id, BACKLOG_DELAY_MS));
+  };
+
+  useEffect(() => { if (!loading) syncAutoPrint(); }, [autoPrint, selectedOutlet, loading]);
+  useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeout); }, []);
 
   // ── Today's date string for comparison (YYYY-MM-DD) ──
   const getTodayStr = () => toDateStr(new Date());
@@ -714,13 +663,8 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
       if (snap.exists()) {
         const d = snap.data();
         setAlertSound(d.alertSound || SOUND_OPTIONS[0].url);
-        setClientInfo({
-          businessName: d.businessName || 'E-Catering Orders',
-          address: d.address || '',
-          paymentId: d.paymentId || '',
-        });
-       setWaSilent(snap.data().waSilentOnPrint === true);
-       setKnownOutlets(snap.data().outlets || {});
+        setWaSilent(d.waSilentOnPrint === true);
+        setKnownOutlets(d.outlets || {});
       }
     });
     return () => unsub();
@@ -743,12 +687,6 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
     })();
   }, [alertSound]);
 
-  // ── Subscribe to printers ──
-  useEffect(() => {
-    if (!clientId) return;
-    return subscribePrinters(clientId, setPrinters, () => {});
-  }, [clientId]);
-
   async function playAlert() {
     if (Platform.OS === 'web' && soundRef.current) {
       soundRef.current.currentTime = 0;
@@ -761,16 +699,16 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
   // ── Fetch orders + executives ──
   useEffect(() => {
     if (!appReady) return;
-    const q = query(collection(db, "orders"),where("clientId", "==", clientId),
-    where("status", "in", [
-    "Active",
-    "Confirm",
-    "Confirmed",
-    "confirmed",
-     ])
-   );
+    const q = query(collection(db, "orders"), where("clientId", "==", clientId),
+      where("status", "in", [
+        "Active",
+        "Confirm",
+        "Confirmed",
+        "confirmed",
+      ])
+    );
     const unsubscribeOrders = onSnapshot(q, (snapshot) => {
-        console.log("Orders received:", snapshot.docs.length);
+      console.log("Orders received:", snapshot.docs.length);
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       list.sort((a, b) => {
         const timeA = a.deliveryTime || '23:59';
@@ -782,12 +720,12 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
       setLoading(false);
 
       snapshot.docChanges().forEach((change) => {
-      if (change.type === 'added') {
-      playAlert();
-      const o = list.find(x => x.id === change.doc.id);
-      if (autoPrintRef.current && o && isAutoPrintable(o)) scheduleAutoPrint(change.doc.id);
-       }
-     });
+        if (change.type === 'added') {
+          playAlert();
+          const o = list.find(x => x.id === change.doc.id);
+          if (autoPrintRef.current && o && isAutoPrintable(o)) scheduleAutoPrint(change.doc.id);
+        }
+      });
     }, (error) => { Alert.alert('Sync Error', error.message); });
 
     const unsubscribeExecs = onSnapshot(
@@ -799,9 +737,6 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
   }, [appReady]);
 
   // ── Derive display list ──
-  // ✅ FIX: Show all VISIBLE_STATUSES (Active + Confirmed variants).
-  // Previously only 'Active' was shown — any order saved with status 'Confirmed'
-  // (e.g. COD orders from Yatri Restro vendor postProcess) was silently hidden.
   const activeOrders = orders.filter(o => {
     if (!VISIBLE_STATUSES.includes(o.status)) return false;
     if (selectedOutlet !== 'ALL' && outletKeyOf(o) !== selectedOutlet) return false;
@@ -818,22 +753,22 @@ useEffect(() => () => { Object.values(autoTimersRef.current).forEach(clearTimeou
   });
 
   const outletOptions = (() => {
-  const map = { ...knownOutlets };
-  orders.forEach(o => {
-    if (o.stationKey && !map[o.stationKey]) map[o.stationKey] = o.station || o.stationKey;
-  });
-  const list = Object.entries(map)
-    .map(([key, label]) => ({ key, label }))
-    .sort((a, b) => a.label.localeCompare(b.label));
-  if (orders.some(o => !o.stationKey)) list.push({ key: '__none__', label: 'Unassigned' });
-  return [{ key: 'ALL', label: 'All Outlets' }, ...list];
-})();
+    const map = { ...knownOutlets };
+    orders.forEach(o => {
+      if (o.stationKey && !map[o.stationKey]) map[o.stationKey] = o.station || o.stationKey;
+    });
+    const list = Object.entries(map)
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    if (orders.some(o => !o.stationKey)) list.push({ key: '__none__', label: 'Unassigned' });
+    return [{ key: 'ALL', label: 'All Outlets' }, ...list];
+  })();
 
-const handleOutletChange = (key) => {
-  setSelectedOutlet(key);
-  setCurrentPage(1);
-  try { localStorage.setItem(`${OUTLET_KEY}_${clientId}`, key); } catch {}
-};
+  const handleOutletChange = (key) => {
+    setSelectedOutlet(key);
+    setCurrentPage(1);
+    try { localStorage.setItem(`${OUTLET_KEY}_${clientId}`, key); } catch {}
+  };
 
   // ── Pagination derived values ──
   const totalItems  = activeOrders.length;
@@ -856,21 +791,17 @@ const handleOutletChange = (key) => {
     waNoticeTimer.current = setTimeout(() => setWaNotice(''), 12000);
   };
 
-  // ── Print ──
-  const printViaBrowser = async (order) => {
+  // ── Print (Silent Print Bridge with Browser fallback + WhatsApp auto-notify) ──
+  const handlePrint = async (order) => {
     try {
       let clientPaymentId = '';
-      // ✅ Pulled from the client's profile instead of being hardcoded, so
-      // every client's receipt shows their own business name and address.
       let clientBusinessName = 'E-Catering Orders';
-      let clientAddress = '';
       try {
         const clientSnap = await getDoc(doc(db, 'clients', clientId));
         if (clientSnap.exists()) {
           const clientData = clientSnap.data();
           clientPaymentId    = clientData.paymentId || '';
           clientBusinessName = clientData.businessName || clientBusinessName;
-          clientAddress      = clientData.address || '';
         }
       } catch (e) {}
 
@@ -978,43 +909,62 @@ const handleOutletChange = (key) => {
   </body>
 </html>`;
 
-      if (Platform.OS === 'web') {
-        const iframe = document.createElement('iframe');
-        iframe.style.display = 'none';
-        document.body.appendChild(iframe);
-        iframe.contentDocument.write(htmlContent);
-        iframe.contentDocument.close();
-
-        const doPrint = () => {
-           iframe.contentWindow.focus();
-           iframe.contentWindow.print();
+      const completeAfterPrint = () => {
         setPrintedOrders(prev => new Set([...prev, order.id]));
         updateDoc(doc(db, 'orders', order.id), { status: 'Completed' }).catch(() => {});
 
         // WhatsApp: silent mode ON ho to kuch bhi mat bhejo
         if (!waSilentRef.current) {
-        const waOrderNo = order.id && order.id.startsWith(`${clientId}_`)
-           ? order.id.slice(clientId.length + 1)
-           : order.orderNo;
-        notifyOrderPrinted(waOrderNo).then((res) => {
-        if (res && res.print === 'failed') {
-        showWaNotice(`Order #${order.orderNo}: WhatsApp message nahi gaya — ${res.error || 'error'}`);
+          const waOrderNo = order.id && order.id.startsWith(`${clientId}_`)
+            ? order.id.slice(clientId.length + 1)
+            : order.orderNo;
+          notifyOrderPrinted(waOrderNo).then((res) => {
+            if (res && res.print === 'failed') {
+              showWaNotice(`Order #${order.orderNo}: WhatsApp message nahi gaya — ${res.error || 'error'}`);
+            }
+          });
         }
-    });
-  }
+      };
 
-  setTimeout(() => { document.body.removeChild(iframe); }, 1000);
-};
+      if (Platform.OS === 'web') {
+        const fallbackBrowserPrint = () => {
+          const iframe = document.createElement('iframe');
+          iframe.style.display = 'none';
+          document.body.appendChild(iframe);
+          iframe.contentDocument.write(htmlContent);
+          iframe.contentDocument.close();
 
-        setTimeout(() => {
-          const img = iframe.contentDocument.getElementById('qrImg');
-          if (img && !img.complete) {
-            img.onload = doPrint;
-            img.onerror = doPrint;
-          } else {
-            doPrint();
+          const doPrint = () => {
+            iframe.contentWindow.focus();
+            iframe.contentWindow.print();
+            completeAfterPrint();
+            setTimeout(() => { document.body.removeChild(iframe); }, 1000);
+          };
+
+          setTimeout(() => {
+            const img = iframe.contentDocument.getElementById('qrImg');
+            if (img && !img.complete) {
+              img.onload = doPrint;
+              img.onerror = doPrint;
+            } else {
+              doPrint();
+            }
+          }, 200);
+        };
+
+        if (bridgeConnected) {
+          try {
+            await printViaBridge(htmlContent, selectedPrinter);
+            completeAfterPrint();
+            return;
+          } catch (bridgeErr) {
+            console.warn('[PrintBridge] Silent print failed, falling back to browser print:', bridgeErr.message);
+            fallbackBrowserPrint();
+            return;
           }
-        }, 200);
+        }
+
+        fallbackBrowserPrint();
       } else {
         Alert.alert('Notice', 'Printing is currently configured for Web only.');
       }
@@ -1024,74 +974,7 @@ const handleOutletChange = (key) => {
     }
   };
 
-    // WiFi/USB print success: order Completed + print info save
-  const markPrinted = (order, printer) => {
-    setPrintedOrders(prev => new Set([...prev, order.id]));
-    updateDoc(doc(db, 'orders', order.id), {
-      status: 'Completed',
-      printStatus: 'printed',
-      printedAt: new Date().toISOString(),
-      printedVia: printer?.name || 'browser',
-      printError: '',
-      printAttempts: increment(1),
-    }).catch(() => {});
-  };
-
-  // Print fail: order Active hi rehta hai, sirf fail ka nishaan lagta hai
-  const markPrintFailed = (order, error) => {
-    updateDoc(doc(db, 'orders', order.id), {
-      printStatus: 'failed',
-      printError: String(error || '').slice(0, 200),
-      lastPrintAttemptAt: new Date().toISOString(),
-      printAttempts: increment(1),
-    }).catch(() => {});
-  };
-
-  // WiFi / USB (direct) printer se print
-  const runBridgePrint = async (order, printer) => {
-    if (printingRef.current.has(order.id)) return;
-    printingRef.current.add(order.id);
-    try {
-      const res = await printOrder(order, printer, {
-        browserPrint: printViaBrowser,
-        receiptOptions: clientInfo,
-      });
-      if (!res.ok) {
-        markPrintFailed(order, res.error);
-        notify('Print nahi hua', res.error || 'Printer se connect nahi ho paya');
-        return;
-      }
-      if (res.mode !== 'browser') markPrinted(order, printer);
-      else if (res.usedFallback) {
-        notify('Direct print nahi hua', `${res.error}\n\nBrowser print khola gaya.`);
-      }
-    } finally {
-      printingRef.current.delete(order.id);
-    }
-  };
-
-  // Print button yahin aata hai
-  const handlePrint = async (order) => {
-    const printer = pickPrinterForOrder(printers, order);
-    // Printer set nahi / browser mode / mobile => purana flow, bilkul same
-    if (Platform.OS !== 'web' || !printer || printer.mode === 'browser') {
-      return printViaBrowser(order);
-    }
-    if (BRIDGE_PREVIEW) {
-      setPreview({ order, printer, receipt: formatOrderReceipt(order, clientInfo), printing: false });
-      return;
-    }
-    await runBridgePrint(order, printer);
-  };
-
-  const confirmPreviewPrint = async () => {
-    if (!preview) return;
-    setPreview(p => ({ ...p, printing: true }));
-    await runBridgePrint(preview.order, preview.printer);
-    setPreview(null);
-  };
-
-  handlePrintRef.current = handlePrint; 
+  handlePrintRef.current = handlePrint;
 
   const openAssignModal = (order, pos) => {
     setSelectedOrder(order);
@@ -1108,8 +991,7 @@ const handleOutletChange = (key) => {
     setAssignModalVisible(false);
   };
 
-  // ── Shared header row (used inside the scroll wrapper on mobile, and
-  //    directly on desktop) ──
+  // ── Shared header row ──
   const TableHeader = () => (
     <View style={[styles.tableHeader, isMobile && { width: TABLE_WIDTH }]}>
       <View style={{ width: 36 }} />
@@ -1124,7 +1006,7 @@ const handleOutletChange = (key) => {
     </View>
   );
 
-  // ── Body: skeleton / empty / list — same content either way ──
+  // ── Body ──
   const TableBody = () => (
     loading ? (
       <SkeletonLoader isMobile={isMobile} />
@@ -1157,10 +1039,9 @@ const handleOutletChange = (key) => {
   );
 
   return (
-
     <SafeAreaView style={styles.container}>
 
-            {/* ── Top bar ── */}
+      {/* ── Top bar ── */}
       <View style={styles.topBar}>
         <View>
           <Text style={styles.heading}>Active Orders</Text>
@@ -1172,25 +1053,36 @@ const handleOutletChange = (key) => {
           </View>
         </View>
 
-        {/* Buttons row: Auto Print + Today Only */}
-        <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
+        {/* Buttons row: Printer Badge + WhatsApp + Auto Print + Today Only */}
+        <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          {Platform.OS === 'web' && bridgeConnected && (
+            <View style={{
+              flexDirection: 'row', alignItems: 'center', gap: 6,
+              backgroundColor: '#f0fdf4', borderWidth: 1, borderColor: '#bbf7d0',
+              paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, maxWidth: isMobile ? 140 : 240,
+            }}>
+              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: '#16a34a' }} />
+              <Text style={{ fontSize: 12, fontWeight: '700', color: '#15803d' }} numberOfLines={1}>
+                {selectedPrinter || 'Default Printer'}
+              </Text>
+            </View>
+          )}
 
-        <TouchableOpacity
-          style={[styles.todayBtn, waSilent && styles.waSilentBtnActive]}
-          onPress={handleWaSilentToggle}
-          activeOpacity={0.8}
-        >
-          <Ionicons
-           name={waSilent ? 'volume-mute' : 'logo-whatsapp'}
-           size={15}
-           color={waSilent ? '#ffffff' : '#0f172a'}
-          />
-             <Text style={[styles.todayBtnText, waSilent && styles.todayBtnTextActive]}>
+          <TouchableOpacity
+            style={[styles.todayBtn, waSilent && styles.waSilentBtnActive]}
+            onPress={handleWaSilentToggle}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name={waSilent ? 'volume-mute' : 'logo-whatsapp'}
+              size={15}
+              color={waSilent ? '#ffffff' : '#0f172a'}
+            />
+            <Text style={[styles.todayBtnText, waSilent && styles.todayBtnTextActive]}>
               {waSilent ? 'WhatsApp OFF' : 'WhatsApp ON'}
-             </Text>
-        </TouchableOpacity>
+            </Text>
+          </TouchableOpacity>
 
-          {/* ✅ NEW: Auto Print toggle button */}
           <TouchableOpacity
             style={[styles.todayBtn, autoPrint && styles.autoPrintBtnActive]}
             onPress={handleAutoPrintToggle}
@@ -1209,7 +1101,6 @@ const handleOutletChange = (key) => {
             )}
           </TouchableOpacity>
 
-          {/* Today Only toggle button (pehle jaisa) */}
           <TouchableOpacity
             style={[styles.todayBtn, todayOnly && styles.todayBtnActive]}
             onPress={handleTodayToggle}
@@ -1234,18 +1125,18 @@ const handleOutletChange = (key) => {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14, flexGrow: 0 }}>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           {outletOptions.map(opt => {
-          const active = selectedOutlet === opt.key;
-          return (
-           <TouchableOpacity
-          key={opt.key}
-          onPress={() => handleOutletChange(opt.key)}
-          style={[styles.todayBtn, active && styles.todayBtnActive]}
-          activeOpacity={0.8}
-        >
-          <Ionicons name="location-outline" size={14} color={active ? '#ffffff' : '#0f172a'} />
-          <Text style={[styles.todayBtnText, active && styles.todayBtnTextActive]}>{opt.label}</Text>
-        </TouchableOpacity>
-           );
+            const active = selectedOutlet === opt.key;
+            return (
+              <TouchableOpacity
+                key={opt.key}
+                onPress={() => handleOutletChange(opt.key)}
+                style={[styles.todayBtn, active && styles.todayBtnActive]}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="location-outline" size={14} color={active ? '#ffffff' : '#0f172a'} />
+                <Text style={[styles.todayBtnText, active && styles.todayBtnTextActive]}>{opt.label}</Text>
+              </TouchableOpacity>
+            );
           })}
         </View>
       </ScrollView>
@@ -1257,13 +1148,10 @@ const handleOutletChange = (key) => {
           <Ionicons name="close" size={14} color="#92400e" />
         </TouchableOpacity>
       ) : null}
-        
+
       {/* ── Table container ── */}
       <View style={styles.tableContainer}>
         {isMobile ? (
-          // Mobile: same table, wrapped in a horizontal ScrollView so wide
-          // (fixed-width) columns can be reached by side-scrolling instead
-          // of being compressed/overlapped.
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator
@@ -1276,7 +1164,6 @@ const handleOutletChange = (key) => {
             </View>
           </ScrollView>
         ) : (
-          // Desktop: unchanged, exactly as before.
           <>
             <TableHeader />
             <TableBody />
@@ -1329,14 +1216,6 @@ const handleOutletChange = (key) => {
           </View>
         </TouchableOpacity>
       </Modal>
-      <PrintPreviewModal
-        visible={!!preview}
-        receipt={preview?.receipt || []}
-        printerName={preview?.printer?.name}
-        printing={!!preview?.printing}
-        onPrint={confirmPreviewPrint}
-        onClose={() => setPreview(null)}
-      />
     </SafeAreaView>
   );
 }
@@ -1427,7 +1306,6 @@ const styles = StyleSheet.create({
   },
   expandedLayout: { flexDirection: 'row', gap: 16 },
 
-  // ── Mobile tab switcher (Items / Customer / Billing) ──
   mobileTabBar: {
     flexDirection: 'row', gap: 6, marginBottom: 12,
     backgroundColor: '#f1f5f9', borderRadius: 8, padding: 4,
