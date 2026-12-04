@@ -1025,12 +1025,60 @@ const {
 // ✅ PRODUCTION MODE — reads only UNSEEN emails, marks them read after
 // processing. markEmailAsRead is now wrapped in withTimeout (Layer 3) so a
 // hung addFlags() call can never block a cycle.
+//
+// ✅ EVENT-DRIVEN + LAST-UID — successfully read-marked UIDs are also
+// remembered per-connection (markedReadByConn) so runPollingCycle can tell
+// which emails are DONE and which are still pending retry.
+const markedReadByConn = new WeakMap();
+
 async function markEmailAsRead(connection, uid) {
   try {
     await withTimeout(connection.addFlags(uid, ["\\Seen"]), 10000, "MARK_READ");
+    let s = markedReadByConn.get(connection);
+    if (!s) {
+      s = new Set();
+      markedReadByConn.set(connection, s);
+    }
+    s.add(uid);
     log(`   ✉️  UID ${uid} marked as read`);
   } catch (e) {
     warn(`   ⚠️  Could not mark UID ${uid} as read: ${e.message}`);
+  }
+}
+
+const wasMarkedRead = (connection, uid) =>
+  !!markedReadByConn.get(connection)?.has(uid);
+
+// ── persistent poller state: lastUid + retry-pending UIDs ──
+// admin SDK use kiya hai taaki Firestore rules ka issue na aaye
+const pollerStateRef = (clientId) =>
+  admin.firestore().doc(`poller_state/${clientId}`);
+
+async function loadPollerState(clientId) {
+  try {
+    const s = await pollerStateRef(clientId).get();
+    if (s.exists) {
+      const d = s.data();
+      return {
+        lastUid: d.lastUid || 0,
+        pendingUids: d.pendingUids || [],
+        uidValidity: d.uidValidity || null,
+      };
+    }
+  } catch (e) {
+    warn(`loadPollerState failed for ${clientId}: ${e.message}`);
+  }
+  return { lastUid: 0, pendingUids: [], uidValidity: null };
+}
+
+async function savePollerState(clientId, state) {
+  try {
+    await pollerStateRef(clientId).set(
+      { ...state, updatedAt: new Date().toISOString() },
+      { merge: true },
+    );
+  } catch (e) {
+    warn(`savePollerState failed for ${clientId}: ${e.message}`);
   }
 }
 
@@ -2163,6 +2211,7 @@ async function processEmail(
 
     if (emailSet.has(uidStr)) {
       sessionUIDCache.add(uid);
+      await markEmailAsRead(connection, uid);
       return;
     }
 
@@ -2506,7 +2555,6 @@ async function processEmail(
         log(
           `${tag}    ⚠️ No valid order number extracted (attempt ${attemptNo}/${MAX_AI_ATTEMPTS}) — stays unread for retry`,
         );
-        sessionUIDCache.add(uid);
       }
       return;
     }
@@ -2712,7 +2760,7 @@ function resetPollerFailures(clientId, businessName) {
   });
 }
 
-const STALE_POLLER_MS = 5 * 60 * 1000; // 5 minutes of silence = considered stuck
+const STALE_POLLER_MS = 10 * 60 * 1000; // 10 minutes of silence = considered stuck
 
 // ═══════════════════════════════════════════════════════════════════════════
 // MULTI-TENANT IMAP POLLER
@@ -2740,6 +2788,53 @@ async function pollClientInbox(
   // with Firestore/Bedrock calls). Without this guard, two cycle() calls
   // could both grab the same IMAP connection at once and corrupt state.
   let cycleRunning = false;
+
+  // ✅ EVENT-DRIVEN + LAST-UID state
+  // pollerState = { lastUid, pendingUids, uidValidity } — persisted in
+  // Firestore (poller_state/<clientId>) so a restart/disconnect resumes
+  // from the last processed UID instead of rescanning.
+  let pollerState = null;
+  // cycle chalte waqt naya mail aaye to skip nahi, khatam hote hi turant rerun
+  let rerunRequested = false;
+  let catchupTimer = null;
+  let reconnectTimer = null;
+  const CATCHUP_MS = 3 * 60 * 1000; // sirf safety net, 20s polling nahi
+
+  function scheduleCatchup(fn) {
+    if (catchupTimer) clearTimeout(catchupTimer);
+    if (!cancelled) catchupTimer = setTimeout(fn, CATCHUP_MS);
+  }
+
+  function scheduleReconnect() {
+    if (cancelled || reconnectTimer) return;
+    const failures = bumpPollerFailure(clientId, clientBusinessName);
+    const backoff =
+      RECONNECT_BACKOFF_STEPS[
+        Math.min(failures - 1, RECONNECT_BACKOFF_STEPS.length - 1)
+      ];
+    warn(`${tag} Connection lost — reconnecting in ${backoff / 1000}s`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      startPolling();
+    }, backoff);
+  }
+
+  async function initPollerState(connection) {
+    const uidValidity = connection.imap._box?.uidvalidity ?? null;
+    pollerState = await loadPollerState(clientId);
+    if (
+      pollerState.uidValidity &&
+      uidValidity &&
+      pollerState.uidValidity !== uidValidity
+    ) {
+      warn(`${tag} UIDVALIDITY changed — saved UIDs invalid, resetting`);
+      pollerState = { lastUid: 0, pendingUids: [], uidValidity };
+    }
+    pollerState.uidValidity = uidValidity;
+    log(
+      `${tag} 📌 Resume from lastUid=${pollerState.lastUid}, pending=${pollerState.pendingUids.length}`,
+    );
+  }
 
   // ✅ Debounce for the IDLE 'mail' event — Gmail can fire several 'mail'
   // events in a burst (e.g. multiple emails arriving together). Without
@@ -2813,8 +2908,14 @@ async function pollClientInbox(
         warn(`${tag} [Layer 2] IMAP socket error (handled, no crash): ${imapErr.message}`);
       });
       connection.imap.on("close", (hadError) => {
-        if (!cancelled) {
-          warn(`${tag} [Layer 2] IMAP connection closed (hadError=${hadError})`);
+        if (cancelled) return;
+        warn(`${tag} [Layer 2] IMAP connection closed (hadError=${hadError})`);
+        // ✅ Ab 20s polling nahi hai, isliye socket close hone par khud
+        // reconnect schedule karna zaroori hai. Purane/jaan-boojh kar band
+        // kiye connection ka close event ignore hota hai.
+        if (connection === activeConn) {
+          activeConn = null;
+          scheduleReconnect();
         }
       });
     } catch (e) {
@@ -2832,7 +2933,7 @@ async function pollClientInbox(
   //
   // Fix: node-imap (which imap-simple wraps) exposes a 'mail' event on the
   // raw connection.imap object — this fires the moment Gmail's IMAP server
-  // pushes a new-mail notification (this is what IMAP IDLE is *for*).
+  // pushes a new-mail notification (this is what IMAP IDLE *for*).
   // Instead of waiting for the next scheduled poll, we run a cycle()
   // IMMEDIATELY when this event fires. Delivery becomes near-instant
   // (seconds) instead of tied to a fixed interval.
@@ -2891,25 +2992,86 @@ async function pollClientInbox(
       // still pass this filter — Guard 4 in processEmail (which compares
       // full timestamps) remains in place as the precise safety net.
       const sinceDate = new Date(clientCreatedAt || Date.now());
-      const messages = await withTimeout(
-        connection.search(["UNSEEN", ["SINCE", sinceDate]], {
-          bodies: ["HEADER.FIELDS (SUBJECT)"],
-          markSeen: false,
-        }),
-        15000,
-        "IMAP_HEADER_SEARCH",
-        connection,
-      );
+      const searchOpts = {
+        bodies: ["HEADER.FIELDS (SUBJECT)"],
+        markSeen: false,
+      };
+      let messages;
+
+      if (!pollerState || pollerState.lastUid === 0) {
+        // pehli baar (ya state reset) — purana behaviour
+        messages = await withTimeout(
+          connection.search(["UNSEEN", ["SINCE", sinceDate]], searchOpts),
+          15000,
+          "IMAP_HEADER_SEARCH",
+          connection,
+        );
+      } else {
+        // lastUid ke baad ke emails. "n:*" hamesha last mail return karta
+        // hai (even if uid < n), isliye filter zaroori hai.
+        messages = (
+          await withTimeout(
+            connection.search(
+              [["UID", `${pollerState.lastUid + 1}:*`]],
+              searchOpts,
+            ),
+            15000,
+            "IMAP_HEADER_SEARCH",
+            connection,
+          )
+        ).filter((m) => m.attributes.uid > pollerState.lastUid);
+
+        // jo pehle retry ke liye pending reh gaye the
+        if (pollerState.pendingUids.length) {
+          const pend = await withTimeout(
+            connection.search(
+              [["UID", pollerState.pendingUids.join(",")]],
+              searchOpts,
+            ),
+            15000,
+            "IMAP_PENDING_SEARCH",
+            connection,
+          );
+          const have = new Set(messages.map((m) => m.attributes.uid));
+          for (const m of pend) {
+            if (!have.has(m.attributes.uid)) messages.push(m);
+          }
+        }
+      }
 
       const today = todayStr();
       const orderMap = getOrderMap(today, clientId);
       const emailSet = getEmailSet(today, clientId);
 
-      const newMessages = messages.filter(
-        (m) => !sessionUIDCache.has(m.attributes.uid),
-      );
+      const newMessages = messages
+        .filter((m) => !sessionUIDCache.has(m.attributes.uid))
+        .sort((a, b) => a.attributes.uid - b.attributes.uid);
       if (newMessages.length > 0)
         log(`${tag} 📩 ${newMessages.length} email(s) to process`);
+
+      // ✅ Har batch ke baad progress save: done (read-marked) UIDs pending se
+      // hatao, retry-able UIDs pending me rakho, aur lastUid aage badhao.
+      const pending = new Set(pollerState.pendingUids);
+      async function commitProgress(batch) {
+        let changed = false;
+        for (const m of batch) {
+          const uid = m.attributes.uid;
+          if (wasMarkedRead(connection, uid)) {
+            if (pending.delete(uid)) changed = true; // done
+          } else if (!pending.has(uid)) {
+            pending.add(uid); // retry-able (incomplete / ai_failed etc.)
+            changed = true;
+          }
+          if (uid > pollerState.lastUid) {
+            pollerState.lastUid = uid;
+            changed = true;
+          }
+        }
+        if (changed) {
+          pollerState.pendingUids = [...pending];
+          await savePollerState(clientId, pollerState);
+        }
+      }
 
       // ✅ Adaptive batch delay — the old fixed 2000ms gap between every
       // batch of 3 added up fast on a busy inbox (e.g. 9 emails = 2 gaps =
@@ -2937,6 +3099,7 @@ async function pollClientInbox(
             ),
           ),
         );
+        await commitProgress(batch);
         const remaining = newMessages.length - (i + BATCH_SIZE);
         if (remaining > 0) await delay(remaining > 6 ? 1500 : 500);
       }
@@ -2952,6 +3115,7 @@ async function pollClientInbox(
 
   async function startPolling() {
     if (cancelled) return;
+    if (catchupTimer) clearTimeout(catchupTimer);
     let connection;
     try {
       await refreshClientSettings();
@@ -2981,6 +3145,7 @@ async function pollClientInbox(
       // freeze startPolling() forever too.
       await withTimeout(connection.openBox("INBOX"), 15000, "OPEN_BOX", connection);
       sessionUIDCache = new Set();
+      await initPollerState(connection); // ✅ lastUid + pending Firestore se load
       resetPollerFailures(clientId, clientBusinessName); // ✅ FIX #3 — reset backoff on success
       log(`${tag} ✅ Connected to inbox`);
 
@@ -2998,7 +3163,9 @@ async function pollClientInbox(
           return;
         }
         if (cycleRunning) {
-          log(`${tag} Cycle already in progress — skipping this trigger`);
+          // skip nahi — current cycle khatam hote hi turant rerun hoga
+          rerunRequested = true;
+          log(`${tag} Cycle already in progress — will rerun right after`);
           return;
         }
         cycleRunning = true;
@@ -3013,6 +3180,7 @@ async function pollClientInbox(
           try {
             connection.end();
           } catch (_) {}
+          activeConn = null; // purane connection ka 'close' event double reconnect na kare
 
           // ✅ FIX #3 — backoff BEFORE attempting reconnect, growing with
           // consecutive failures instead of retrying instantly every time.
@@ -3047,6 +3215,7 @@ async function pollClientInbox(
               connection,
             );
             sessionUIDCache = new Set();
+            await initPollerState(connection); // ✅ lastUid + pending reload
             resetPollerFailures(clientId, clientBusinessName);
             log(`${tag} ✅ Reconnected`);
 
@@ -3077,13 +3246,15 @@ async function pollClientInbox(
           }
         }
         cycleRunning = false;
-        // ✅ Shortened fallback interval (30s → 20s). This is now just a
-        // safety net — real-time delivery comes from the IMAP IDLE 'mail'
-        // listener above, which fires within seconds of Gmail receiving
-        // mail. This fallback only matters if a push notification is ever
-        // missed, and 20s keeps the worst case comfortably under the
-        // 1-2 min target even stacked with a retry or two.
-        if (!cancelled) setTimeout(cycle, 20000);
+        // ✅ Event-driven: real-time delivery comes from the IMAP IDLE 'mail'
+        // listener. Yahan 20s polling nahi — sirf ek single catch-up timer
+        // (CATCHUP_MS) safety net ke liye, aur cycle chalte waqt aaya mail
+        // event rerunRequested se turant handle hota hai.
+        if (rerunRequested) {
+          rerunRequested = false;
+          return cycle();
+        }
+        scheduleCatchup(cycle);
       }
 
       attachMailListener(connection, cycle); // ✅ Fix #1 — push-based trigger
@@ -3109,6 +3280,8 @@ async function pollClientInbox(
     cancelled = true;
     log(`${tag} Stop requested`);
     if (idleDebounceTimer) clearTimeout(idleDebounceTimer);
+    if (catchupTimer) clearTimeout(catchupTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     if (activeConn) {
       try {
         activeConn.end();
