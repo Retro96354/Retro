@@ -1,78 +1,48 @@
+
 "use strict";
 
 /**
  * VENDOR: YATRIBHOJAN
- * Sender domain : yatribhojan.com  (vendors@yatribhojan.com)
+ * Sender domain : yatribhojan.com
  * Transport     : Zoho Mail (ZohoMail)
- * Content-Type  : text/html; charset=utf-8 — single <div>, NO <table>
- * Transfer      : 7bit / quoted-printable
+ * Content-Type  : text/html / plain text
  *
- * VERIFIED AGAINST: real .eml Order No 57562926 (20-Jun-2026)
+ * DOM PARSING: LINE-BASED PATH (parseLineBasedOrder in backend.js).
+ * AI fallback used only when line-based parsing returns null.
  *
- * DOM PARSING: LINE-BASED PATH (parseLineBasedOrder in backend.js, FIX 7).
- * AI fallback used only when line-based parse returns null (e.g. 0 items found).
+ * DATE FORMATS SUPPORTED:
  *
- * ── HTML LAYOUT ────────────────────────────────────────────────────────────
+ * 1. DD-MM-YYYY
+ *    Example: 20-06-2026 -> 2026-06-20
  *
- * NOT a table. The entire email body is ONE <div> with <br/> tags separating
- * plain "KEY: VALUE" lines — structurally identical to Spicywagon's format.
- * After <br/> → newline conversion + tag-strip, exact line sequence is:
+ * 2. MM-DD-YYYY
+ *    Example: 06-20-2026 -> 2026-06-20
  *
- *   NEW ORDER !!
- *   -----
- *   ORDER NO: 57562926
- *   PAYMODE: COD
- *   -----
- *   DELIVERY: 20-06-2026, ETA: 22:30
- *   STATION: VADODARA (BRC)
- *   TRAIN: 06544, BKN YPR SPL
- *   COACH: S4, SEAT: 37
- *   -----
- *   ITEM DETAILS
- *   ************
- *   Saada Thali X 1
- *   ************
- *   DELIVERY CHARGE: Rs 0
- *   NET TOTAL: Rs 175
- *   -----
- *   CUSTOMER DETAILS
- *   -----
- *   NAME: Poona Ram
- *   MOB: 8690448306
- *   -----
- *   THANKYOU :) TEAM YATRIBHOJAN
+ * DATABASE FORMAT:
+ *    Always YYYY-MM-DD
  *
- * ── KEY PARSING RULES ──────────────────────────────────────────────────────
+ * DATE DETECTION:
+ * - First value > 12  => DD-MM-YYYY
+ * - Second value > 12 => MM-DD-YYYY
+ * - Both values <= 12 => MM-DD-YYYY (default)
  *
- * ORDER NO: "ORDER NO:" line → digits → e.g. "57562926".
+ * IMPORTANT:
+ * Dates where both day and month are <= 12 are ambiguous.
+ * The default is MM-DD-YYYY based on the latest verified emails.
+ * Such dates cannot be reliably distinguished without knowing
+ * the vendor's date convention for that particular email.
  *
- * PAYMENT: "PAYMODE:" line. Uses DASH not underscore: "CASH-ON-DELIVERY".
- *   "COD"→"COD", "CASH-ON-DELIVERY"→"COD", "ONLINE"/"PREPAID"→"Prepaid".
+ * TIME:
+ *    ETA: HH:MM
  *
- * DATE/TIME: "DELIVERY:" line format "DD-MM-YYYY, ETA: HH:MM"
- *   → deliveryDate=YYYY-MM-DD, deliveryTime=HH:MM (value after "ETA:").
- *   e.g. "20-06-2026, ETA: 22:30" → deliveryDate=2026-06-20, deliveryTime=22:30
+ * COACH:
+ *    COACH: S4, SEAT: 37 -> S4/37
  *
- * TRAIN: "TRAIN:" line → full string e.g. "06544, BKN YPR SPL" (comma separator).
+ * ITEMS:
+ *    Item Name X quantity
  *
- * COACH: "COACH:" line — coach and seat on SAME line, comma-separated:
- *   "COACH: S4, SEAT: 37" → combine as "S4/37".
- *
- * ITEMS: Between "ITEM DETAILS" marker line and the "DELIVERY CHARGE:" line.
- *   "************" separator lines are noise — skip them.
- *   Each real item line format: "Item Name X qty" (capital or lowercase X).
- *   e.g. "Saada Thali X 1" → name="Saada Thali", qty=1
- *   Multiple items appear as consecutive lines (verified against Spicywagon's
- *   identical multi-item pattern — same vendor email template family).
- *   PRICE: No individual item prices given — set each item price=0.
- *
- * CUSTOMER: "NAME:" line.
- * CONTACT: "MOB:" line — 10-digit number.
- *
- * TOTAL: "NET TOTAL:" line — strip "Rs " prefix. e.g. "Rs 175" → 175.
- *   This is the only total shown (no separate "Amount to be collected" /
- *   "Grand Total" split like RailYatri — NET TOTAL is always the ground truth
- *   for both COD and Prepaid Yatribhojan orders).
+ * TOTAL:
+ *    NET TOTAL: Rs 175
  */
 
 const domConfig = {
@@ -88,8 +58,21 @@ const domConfig = {
       match: /^PAYMODE:\s*(.+)$/i,
       transform: v => {
         const u = v.trim().toUpperCase();
-        if (u === 'COD' || u === 'CASH-ON-DELIVERY' || u === 'CASH_ON_DELIVERY') return 'COD';
-        if (['PREPAID', 'PRE-PAID', 'ONLINE', 'PAID'].includes(u)) return 'Prepaid';
+
+        if (
+          u === 'COD' ||
+          u === 'CASH-ON-DELIVERY' ||
+          u === 'CASH_ON_DELIVERY'
+        ) {
+          return 'COD';
+        }
+
+        if (
+          ['PREPAID', 'PRE-PAID', 'ONLINE', 'PAID'].includes(u)
+        ) {
+          return 'Prepaid';
+        }
+
         return 'COD';
       },
     },
@@ -105,9 +88,9 @@ const domConfig = {
     },
 
     station: {
-     match: /^STATION:\s*(.+)$/i,
-     transform: v => v.trim() || null,
-   },
+      match: /^STATION:\s*(.+)$/i,
+      transform: v => v.trim() || null,
+    },
 
     _coachRaw: {
       match: /^COACH:\s*(.+)$/i,
@@ -123,8 +106,15 @@ const domConfig = {
       match: /^MOB:\s*(.+)$/i,
       transform: v => {
         const digits = v.replace(/\D/g, '');
-        if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
-        if (digits.length === 10) return digits;
+
+        if (digits.length === 12 && digits.startsWith('91')) {
+          return digits.slice(2);
+        }
+
+        if (digits.length === 10) {
+          return digits;
+        }
+
         return digits.slice(-10) || null;
       },
     },
@@ -148,40 +138,140 @@ const domConfig = {
   },
 
   postProcess(order) {
-    // ── Split _deliveryRaw "20-06-2026, ETA: 22:30" → deliveryDate + deliveryTime ──
+
+    // =====================================================
+    // DELIVERY DATE PARSING
+    // Supports DD-MM-YYYY and MM-DD-YYYY
+    // Output always YYYY-MM-DD
+    // =====================================================
+
     const raw = order._deliveryRaw || '';
-    const m = raw.match(/(\d{2})-(\d{2})-(\d{4}),\s*ETA:\s*(\d{1,2}:\d{2})/i);
+
+    const m = raw.match(
+      /(\d{1,2})-(\d{1,2})-(\d{4}),?\s*ETA:\s*(\d{1,2}:\d{2})/i
+    );
+
     if (m) {
-      order.deliveryDate = `${m[3]}-${m[2]}-${m[1]}`; // YYYY-MM-DD
-      order.deliveryTime = m[4].length === 4 ? '0' + m[4] : m[4];
+
+      const first = parseInt(m[1], 10);
+      const second = parseInt(m[2], 10);
+      const year = parseInt(m[3], 10);
+
+      let day;
+      let month;
+
+      if (first > 12) {
+
+        // DD-MM-YYYY
+        day = first;
+        month = second;
+
+      } else if (second > 12) {
+
+        // MM-DD-YYYY
+        month = first;
+        day = second;
+
+      } else {
+
+        // Ambiguous date:
+        // Default to MM-DD-YYYY based on verified
+        // latest YatriBhojan email samples.
+
+        month = first;
+        day = second;
+      }
+
+      // Strict date validation
+
+      const date = new Date(
+        Date.UTC(year, month - 1, day)
+      );
+
+      if (
+        date.getUTCFullYear() === year &&
+        date.getUTCMonth() === month - 1 &&
+        date.getUTCDate() === day
+      ) {
+
+        // Always save as YYYY-MM-DD
+
+        order.deliveryDate =
+          `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+        // Normalize time to HH:MM
+
+        order.deliveryTime = m[4].padStart(5, '0');
+
+      } else {
+
+        order.deliveryDate = null;
+        order.deliveryTime = null;
+      }
+
     } else {
+
       order.deliveryDate = null;
       order.deliveryTime = null;
     }
+
     delete order._deliveryRaw;
 
-    // ── Combine _coachRaw "S4, SEAT: 37" → "S4/37" ─────────────────────────
+
+    // =====================================================
+    // COACH + SEAT PARSING
+    // Example: S4, SEAT: 37 -> S4/37
+    // =====================================================
+
     const coachRaw = order._coachRaw || '';
-    const cm = coachRaw.match(/^(.+?),\s*SEAT:\s*(\S+)/i);
-    order.coach = cm ? `${cm[1].trim()}/${cm[2].trim()}` : (coachRaw || null);
+
+    const cm = coachRaw.match(
+      /^(.+?),\s*SEAT:\s*(\S+)/i
+    );
+
+    order.coach = cm
+      ? `${cm[1].trim()}/${cm[2].trim()}`
+      : (coachRaw || null);
+
     delete order._coachRaw;
 
     return order;
   },
 };
 
+
+// =========================================================
+// VENDOR MATCHERS
+// =========================================================
+
 const matchers = [
-  { match: "yatribhojan", name: "YatriBhojan", type: "yatribhojan" },
+  {
+    match: "yatribhojan",
+    name: "YatriBhojan",
+    type: "yatribhojan",
+  },
 ];
 
 const type = "yatribhojan";
 
-const rule = `VENDOR: YATRIBHOJAN
-ORDER NO: Field label is "ORDER NO" — value is a plain integer like "57510466". Use this as orderNo.
 
-EMAIL FORMAT: Plain text email (no HTML). Fields are on separate lines with "KEY: VALUE" format.
+// =========================================================
+// AI FALLBACK RULE
+// =========================================================
+
+const rule = `VENDOR: YATRIBHOJAN
+
+ORDER NO:
+Field label is "ORDER NO".
+Value is a plain integer.
+Use this as orderNo.
+
+EMAIL FORMAT:
+HTML or plain text email.
+Fields are on separate lines with KEY: VALUE format.
 
 EXACT EMAIL STRUCTURE:
+
   ORDER NO: 57510466
   PAYMODE: CASH-ON-DELIVERY
   -----
@@ -201,20 +291,75 @@ EXACT EMAIL STRUCTURE:
   NAME: SUMIT SANJAY CHAVAN
   MOB: 9321434178
 
-- ORDER NO: "ORDER NO" field — strip any leading #.
-- PAYMENT: "PAYMODE" field. "CASH-ON-DELIVERY"→"COD", "ONLINE"→"Prepaid".
-  Note: uses DASH not underscore: "CASH-ON-DELIVERY".
-- DATE: "DELIVERY" field format is "DD-MM-YYYY, ETA: HH:MM"
-  → deliveryDate=YYYY-MM-DD, deliveryTime=HH:MM (after "ETA:").
-- TRAIN: "TRAIN" field — full string e.g. "09562, OKHA BDTS SPL".
-- COACH: "COACH" and "SEAT" appear on THE SAME LINE separated by comma:
-  "COACH: S2, SEAT: 1" → combine as "S2/1".
-  Extract value after "COACH:" as coach, value after "SEAT:" as seat, join with "/".
-- ITEMS: Each item is on its own line as "Item Name X quantity"
-  → qty is the number AFTER the "X" (or "x"). e.g. "Veg Biriyani X 3" → qty=3.
-- PRICE: No individual item prices given. Set each item price=0.
-- CUSTOMER: "NAME" field.
-- CONTACT: "MOB" field — 10-digit number.
-- TOTAL: "NET TOTAL" field — strip "Rs " prefix. e.g. "Rs 594" → 594.`;
+PARSING RULES:
 
-module.exports = { matchers, type, rule, domConfig };
+- ORDER NO:
+  Extract ORDER NO value.
+  Strip any leading # and non-digit characters.
+
+- PAYMENT:
+  PAYMODE: COD -> COD
+  PAYMODE: CASH-ON-DELIVERY -> COD
+  PAYMODE: ONLINE -> Prepaid
+  PAYMODE: PREPAID -> Prepaid
+
+- DELIVERY DATE:
+  Supports DD-MM-YYYY and MM-DD-YYYY.
+  Examples:
+  20-06-2026 -> 2026-06-20
+  06-20-2026 -> 2026-06-20
+
+  Always return deliveryDate in YYYY-MM-DD format.
+
+  When both date components are <= 12,
+  the format is ambiguous.
+  Default to MM-DD-YYYY based on latest verified samples.
+
+- DELIVERY TIME:
+  Extract time after ETA: in HH:MM format.
+
+- STATION:
+  Extract full STATION value.
+
+- TRAIN:
+  Extract full TRAIN value.
+  Example: 09562, OKHA BDTS SPL
+
+- COACH:
+  COACH and SEAT appear on the same line.
+  Example: COACH: S2, SEAT: 1
+  Combine as S2/1.
+
+- ITEMS:
+  Each item appears on its own line.
+  Format: Item Name X quantity.
+  Extract quantity after X or x.
+  Multiple items must be extracted separately.
+
+- PRICE:
+  Individual item prices are not provided.
+  Set each item price to 0.
+
+- CUSTOMER:
+  Extract NAME field.
+
+- CONTACT:
+  Extract MOB field.
+  Return 10-digit mobile number.
+
+- DELIVERY CHARGE:
+  Extract DELIVERY CHARGE value.
+  Strip Rs prefix.
+
+- TOTAL:
+  Extract NET TOTAL value.
+  Strip Rs prefix.
+  Use NET TOTAL as the order total.
+
+IMPORTANT:
+Preserve all item names and quantities.
+Do not invent individual item prices.
+Do not confuse email received date with delivery date.
+Always normalize deliveryDate to YYYY-MM-DD.`;
+
+module.exports = { matchers, type, rule, domConfig, };
