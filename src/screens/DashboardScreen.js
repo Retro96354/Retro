@@ -139,7 +139,7 @@ const PaginationBar = ({ currentPage, totalItems, itemsPerPage, onPageChange, on
 // ─────────────────────────────────────────────────────────────────────────────
 // Expandable Order Row
 // ─────────────────────────────────────────────────────────────────────────────
-const ExpandableOrderRow = ({ item, onPrint, onAssign, onCancel, isPrinted, isMobile }) => {
+const ExpandableOrderRow = ({ item, onPrint, onAssign, onComplete, isPrinted, isMobile }) => {
   const [expanded, setExpanded] = useState(false);
   const [mobileTab, setMobileTab] = useState('items');
   const STORAGE_KEY = 'viewedOrders';
@@ -296,8 +296,8 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, onCancel, isPrinted, isMo
               </View>
             )}
           </View>
-          <TouchableOpacity style={styles.cancelBtn} onPress={() => onCancel(item)}>
-              <Ionicons name="close-outline" size={18} color="#ffffff" />
+          <TouchableOpacity style={styles.completeBtn} onPress={() => onComplete(item)}>
+              <Ionicons name="checkmark-done-outline" size={18} color="#ffffff" />
           </TouchableOpacity>
         </View>
       </TouchableOpacity>
@@ -994,22 +994,22 @@ export default function DashboardScreen({ clientId }) {
     setAssignModalVisible(false);
   };
 
-  const handleCancelOrder = async (order) => {
+  const handleMarkCompleted = async (order) => {
   try {
-    // agar auto-print ka timer chal raha ho to use rok do
+    // auto-print ka timer chal raha ho to rok do
     if (autoTimersRef.current[order.id]) {
       clearTimeout(autoTimersRef.current[order.id]);
       delete autoTimersRef.current[order.id];
     }
-    // auto-print dobara is order ko pick na kare
+    // auto-print is order ko pick na kare
     autoPrintedRef.current.add(order.id);
 
-    await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled' });
+    await updateDoc(doc(db, 'orders', order.id), { status: 'Completed' });
   } catch (e) {
     autoPrintedRef.current.delete(order.id);
-    Alert.alert('Error', 'Order cancel nahi ho paya: ' + e.message);
+    Alert.alert('Error', 'Order complete nahi ho paya: ' + e.message);
   }
-};
+  };
   // ── Shared header row ──
   const TableHeader = () => (
     <View style={[styles.tableHeader, isMobile && { width: TABLE_WIDTH }]}>
@@ -1045,7 +1045,7 @@ export default function DashboardScreen({ clientId }) {
             item={item}
             onPrint={handlePrint}
             onAssign={openAssignModal}
-            onCancel={handleCancelOrder}
+            onComplete={handleMarkCompleted}
             isPrinted={printedOrders.has(item.id)}
             isMobile={isMobile}
           />
@@ -1431,9 +1431,9 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1, shadowRadius: 10,
     elevation: 6, overflow: 'hidden', zIndex: 999,
   },
-  cancelBtn: {
+  completeBtn: {
   width: 32, height: 32, borderRadius: 6,
-  backgroundColor: '#dc2626', justifyContent: 'center', alignItems: 'center',
+  backgroundColor: '#0f766e', justifyContent: 'center', alignItems: 'center',
   },
   pageSizeOption: {
     flexDirection: 'row', alignItems: 'center',
