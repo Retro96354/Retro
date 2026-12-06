@@ -994,34 +994,22 @@ export default function DashboardScreen({ clientId }) {
     setAssignModalVisible(false);
   };
 
-  const handleCancelOrder = (order) => {
-  const doCancel = async () => {
-    try {
-      // agar auto-print ka timer chal raha ho to use rok do
-      if (autoTimersRef.current[order.id]) {
-        clearTimeout(autoTimersRef.current[order.id]);
-        delete autoTimersRef.current[order.id];
-      }
-      // auto-print dobara is order ko pick na kare
-      autoPrintedRef.current.add(order.id);
-
-      await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled' });
-    } catch (e) {
-      autoPrintedRef.current.delete(order.id);
-      Alert.alert('Error', 'Order cancel nahi ho paya: ' + e.message);
+  const handleCancelOrder = async (order) => {
+  try {
+    // agar auto-print ka timer chal raha ho to use rok do
+    if (autoTimersRef.current[order.id]) {
+      clearTimeout(autoTimersRef.current[order.id]);
+      delete autoTimersRef.current[order.id];
     }
-  };
+    // auto-print dobara is order ko pick na kare
+    autoPrintedRef.current.add(order.id);
 
-  if (Platform.OS === 'web') {
-    if (window.confirm(`Order #${order.orderNo} cancel karna hai?`)) doCancel();
-  } else {
-    Alert.alert('Cancel Order', `Order #${order.orderNo} cancel karna hai?`, [
-      { text: 'No', style: 'cancel' },
-      { text: 'Yes, Cancel', style: 'destructive', onPress: doCancel },
-    ]);
+    await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled' });
+  } catch (e) {
+    autoPrintedRef.current.delete(order.id);
+    Alert.alert('Error', 'Order cancel nahi ho paya: ' + e.message);
   }
 };
-
   // ── Shared header row ──
   const TableHeader = () => (
     <View style={[styles.tableHeader, isMobile && { width: TABLE_WIDTH }]}>
