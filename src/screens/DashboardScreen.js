@@ -40,7 +40,7 @@ const COL_W = {
   vendor:  130,
   train:   140,
   payment: 100,
-  actions: 130,
+  actions: 170,
 };
 const TABLE_WIDTH =
   COL_W.expand + COL_W.status + COL_W.orderNo + COL_W.date + COL_W.time +
@@ -139,7 +139,7 @@ const PaginationBar = ({ currentPage, totalItems, itemsPerPage, onPageChange, on
 // ─────────────────────────────────────────────────────────────────────────────
 // Expandable Order Row
 // ─────────────────────────────────────────────────────────────────────────────
-const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) => {
+const ExpandableOrderRow = ({ item, onPrint, onAssign, onCancel, isPrinted, isMobile }) => {
   const [expanded, setExpanded] = useState(false);
   const [mobileTab, setMobileTab] = useState('items');
   const STORAGE_KEY = 'viewedOrders';
@@ -296,6 +296,9 @@ const ExpandableOrderRow = ({ item, onPrint, onAssign, isPrinted, isMobile }) =>
               </View>
             )}
           </View>
+          <TouchableOpacity style={styles.cancelBtn} onPress={() => onCancel(item)}>
+              <Ionicons name="close-outline" size={18} color="#ffffff" />
+          </TouchableOpacity>
         </View>
       </TouchableOpacity>
 
@@ -991,6 +994,34 @@ export default function DashboardScreen({ clientId }) {
     setAssignModalVisible(false);
   };
 
+  const handleCancelOrder = (order) => {
+  const doCancel = async () => {
+    try {
+      // agar auto-print ka timer chal raha ho to use rok do
+      if (autoTimersRef.current[order.id]) {
+        clearTimeout(autoTimersRef.current[order.id]);
+        delete autoTimersRef.current[order.id];
+      }
+      // auto-print dobara is order ko pick na kare
+      autoPrintedRef.current.add(order.id);
+
+      await updateDoc(doc(db, 'orders', order.id), { status: 'Cancelled' });
+    } catch (e) {
+      autoPrintedRef.current.delete(order.id);
+      Alert.alert('Error', 'Order cancel nahi ho paya: ' + e.message);
+    }
+  };
+
+  if (Platform.OS === 'web') {
+    if (window.confirm(`Order #${order.orderNo} cancel karna hai?`)) doCancel();
+  } else {
+    Alert.alert('Cancel Order', `Order #${order.orderNo} cancel karna hai?`, [
+      { text: 'No', style: 'cancel' },
+      { text: 'Yes, Cancel', style: 'destructive', onPress: doCancel },
+    ]);
+  }
+};
+
   // ── Shared header row ──
   const TableHeader = () => (
     <View style={[styles.tableHeader, isMobile && { width: TABLE_WIDTH }]}>
@@ -1026,6 +1057,7 @@ export default function DashboardScreen({ clientId }) {
             item={item}
             onPrint={handlePrint}
             onAssign={openAssignModal}
+            onCancel={handleCancelOrder}
             isPrinted={printedOrders.has(item.id)}
             isMobile={isMobile}
           />
@@ -1410,6 +1442,10 @@ const styles = StyleSheet.create({
     shadowColor: '#000', shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.1, shadowRadius: 10,
     elevation: 6, overflow: 'hidden', zIndex: 999,
+  },
+  cancelBtn: {
+  width: 32, height: 32, borderRadius: 6,
+  backgroundColor: '#dc2626', justifyContent: 'center', alignItems: 'center',
   },
   pageSizeOption: {
     flexDirection: 'row', alignItems: 'center',
