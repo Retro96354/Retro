@@ -1,5 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // RETRO BACKEND — backend.js
+// DOM-ONLY PARSING (AI / Bedrock fully removed)
 // ═══════════════════════════════════════════════════════════════════════════
 require("dotenv").config({
   path: require("path").join(__dirname, "..", ".env"),
@@ -21,11 +22,6 @@ const { initializeApp } = require("firebase/app");
 const { getFirestore, collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, addDoc, query, where, onSnapshot, runTransaction, } = require("firebase/firestore");
 
 const { getAuth, signInWithCustomToken } = require("firebase/auth");
-
-const {
-  BedrockRuntimeClient,
-  ConverseCommand,
-} = require("@aws-sdk/client-bedrock-runtime");
 
 // ═══════════════════════════════════════════════════════════════════════════
 // MANDATORY ENV-VAR STARTUP CHECK
@@ -495,7 +491,8 @@ async function recordProcessedEmail(uidStr, orderNo, status, clientId, extraFiel
     "duplicate",
     "blocked_sender",
     "skipped_fake",
-    "ai_exhausted",
+    "ai_exhausted", // legacy status from the old AI flow — kept so old docs stay permanent
+    "dom_failed",
   ];
   if (permanentStatuses.includes(status)) {
     emailSet.add(uidStr);
@@ -880,13 +877,6 @@ app.delete("/api/data/client/:clientId/all", requireAdmin, async (req, res) => {
 
 app.listen(PORT, () => log(`RETRO Backend running on port ${PORT}`));
 
-// ═══════════════════════════════════════════════════════════════════════════
-// PDF PARSE
-// ═══════════════════════════════════════════════════════════════════════════
-let pdfParseLib = require("pdf-parse");
-let pdfParse = pdfParseLib.default || pdfParseLib;
-if (typeof pdfParse !== "function") pdfParse = async () => ({ text: "" });
-
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -954,66 +944,10 @@ function withTimeout(promise, ms, label, connectionToKillOnTimeout = null) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ✅ AI ATTEMPT LIMIT
-// ═══════════════════════════════════════════════════════════════════════════
-const MAX_AI_ATTEMPTS = 5;
-
-// ═══════════════════════════════════════════════════════════════════════════
-// ✅ GLOBAL BEDROCK CONCURRENCY LIMITER
-//
-// Problem: with N clients each processing batches of up to BATCH_SIZE emails
-// in parallel, the number of SIMULTANEOUS Bedrock calls scales with N — e.g.
-// 15 clients × 3 = up to 45 concurrent calls. AWS Bedrock has per-account
-// rate/concurrency limits; hitting them causes calls to fail, which feeds
-// straight into the retry/backoff path and stacks up delay across cycles —
-// exactly the kind of "works with 2 clients, breaks at 15" scaling failure.
-//
-// Fix: a simple counting semaphore. Every Bedrock call (new-order parse,
-// update parse, missing-field fill) acquires a slot first. Only
-// MAX_CONCURRENT_AI calls run at once system-wide; everything else queues
-// and runs as soon as a slot frees up — no calls are ever rejected outright,
-// they just wait their turn instead of all firing at once and tripping
-// AWS-side throttling.
-// ═══════════════════════════════════════════════════════════════════════════
-const MAX_CONCURRENT_AI = 6;
-let _aiActiveCount = 0;
-const _aiWaitQueue = [];
-
-function acquireAISlot() {
-  return new Promise((resolve) => {
-    const tryAcquire = () => {
-      if (_aiActiveCount < MAX_CONCURRENT_AI) {
-        _aiActiveCount++;
-        resolve();
-      } else {
-        _aiWaitQueue.push(tryAcquire);
-      }
-    };
-    tryAcquire();
-  });
-}
-
-function releaseAISlot() {
-  _aiActiveCount--;
-  const next = _aiWaitQueue.shift();
-  if (next) next();
-}
-
-async function withAISlot(fn) {
-  await acquireAISlot();
-  try {
-    return await fn();
-  } finally {
-    releaseAISlot();
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// VENDOR REGISTRY
+// VENDOR REGISTRY  (DOM configs only — AI rules no longer used)
 // ═══════════════════════════════════════════════════════════════════════════
 const {
   VENDOR_MAP,
-  VENDOR_RULES,
   VENDOR_DOM_CONFIGS,
   VENDOR_SKIP_SUBJECTS,
 } = require("./vendor-rules");
@@ -1119,6 +1053,9 @@ async function registerOutlet(clientId, station, stationKey) {
   }
 }
 
+// ✅ Required fields check. deliveryDate MUST be strictly YYYY-MM-DD —
+// anything else is treated as missing, so a wrongly formatted date can
+// never reach the database.
 function getMissingFields(orderData) {
   const missing = [];
   const name = (orderData.customerName || "").trim();
@@ -1133,15 +1070,14 @@ function getMissingFields(orderData) {
   if (!(orderData.trainInfo || "").trim() || orderData.trainInfo === "N/A")
     missing.push("trainInfo");
   const date = (orderData.deliveryDate || "").trim();
-  if (!date || date === "N/A" || date === "YYYY-MM-DD")
-    missing.push("deliveryDate");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) missing.push("deliveryDate");
   return missing.length > 0 ? missing.join(", ") : null;
 }
 
 const cleanFloat = (val) =>
   parseFloat((val || 0).toString().replace(/[^\d.]/g, "")) || 0;
 
-// ── HTML to plain text — used for AI path (text/plain vendors) ──────────────
+// ── HTML to plain text — used for station fallback ──────────────────────────
 function htmlToText(html) {
   return html
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
@@ -1166,8 +1102,9 @@ function htmlToText(html) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DOM ORDER PARSER — text/html vendors only
-// (unchanged from previous version — all vendor fixes 1-9c preserved)
+// DOM ORDER PARSER — text/html vendors
+// ctx = { receivedAt: Date } — email ki received date, vendor rules ke
+// postProcess ko di jaati hai (ambiguous DD-MM / MM-DD dates resolve karne ke liye)
 // ═══════════════════════════════════════════════════════════════════════════
 function htmlToLines(htmlBody) {
   return htmlBody
@@ -1189,7 +1126,7 @@ function htmlToLines(htmlBody) {
     .filter(Boolean);
 }
 
-function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
+function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag, ctx = {}) {
   try {
     const lines = htmlToLines(htmlBody);
     const order = { vendorName };
@@ -1213,7 +1150,7 @@ function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
     if (itemsCfg) {
       let inItems = false;
 
-      // ✅ NEW — "stride" mode: for vendors whose HTML flattens each table
+      // "stride" mode: for vendors whose HTML flattens each table
       // cell onto its own line, so one item spans N consecutive lines
       // (e.g. name, price, qty, total) instead of one combined line.
       // Activated only when the vendor config sets groupSize + columns —
@@ -1287,11 +1224,11 @@ function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
     order.items = items;
 
     if (items.length === 0) {
-      warn(`${tag} ⚠ line-based DOM parse found 0 items — returning null to trigger AI fallback`);
+      warn(`${tag} ⚠ line-based DOM parse found 0 items — returning null`);
       return null;
     }
 
-    // ✅ NEW — label→next-line footer capture (e.g. "Payable Total:" on one
+    // label→next-line footer capture (e.g. "Payable Total:" on one
     // line, "Rs. 792.75" on the next). Mirrors captureFooterTotal from the
     // cheerio table path, adapted for flattened line-based vendors.
     if (domConfig.lineBasedFooter) {
@@ -1308,7 +1245,8 @@ function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
 
     let finalOrder = order;
     if (typeof domConfig.postProcess === "function") {
-      finalOrder = domConfig.postProcess(order) || order;
+      // ✅ ctx.receivedAt → ambiguous delivery dates resolve karne ke liye
+      finalOrder = domConfig.postProcess(order, ctx) || order;
     }
 
     finalOrder.vendorName = vendorName;
@@ -1326,9 +1264,9 @@ function parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
   }
 }
 
-function parseDomOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
+function parseDomOrder(htmlBody, vendorName, vendorType, domConfig, tag, ctx = {}) {
   if (domConfig.lineBased) {
-    return parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag);
+    return parseLineBasedOrder(htmlBody, vendorName, vendorType, domConfig, tag, ctx);
   }
 
   try {
@@ -1617,7 +1555,7 @@ function parseDomOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
 
     if (!headerFound || items.length === 0) {
       warn(
-        `${tag} DOM parser: items table not found or empty — falling back to AI`,
+        `${tag} DOM parser: items table not found or empty`,
       );
       return null;
     }
@@ -1626,7 +1564,7 @@ function parseDomOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
     order.subTotal = items.reduce((s, it) => s + it.price * it.quantity, 0);
 
     const finalOrder = domConfig.postProcess
-      ? domConfig.postProcess(order)
+      ? domConfig.postProcess(order, ctx)
       : order;
 
     finalOrder.vendorName = vendorName;
@@ -1645,424 +1583,10 @@ function parseDomOrder(htmlBody, vendorName, vendorType, domConfig, tag) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// AI — AWS BEDROCK BASE CALL
+// CHANGE DETECTION — existing order vs freshly DOM-parsed order
+// (pehle AI update-parser tha; ab seedha field compare)
 // ═══════════════════════════════════════════════════════════════════════════
-async function callBedrockAI(prompt) {
-  const keyId = process.env.AWS_ACCESS_KEY_ID || "";
-  const secretKey = process.env.AWS_SECRET_ACCESS_KEY || "";
-  const bearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK || "";
-  const endpointUrl = process.env.AWS_BEDROCK_ENDPOINT || "";
-  const useBearer = bearerToken || keyId.startsWith("BedrockAPIKey");
-
-  if (useBearer) {
-    const token =
-      bearerToken ||
-      (secretKey.startsWith("ABSK")
-        ? Buffer.from(secretKey.substring(4), "base64").toString("utf-8")
-        : "");
-    if (!token) {
-      err("Bearer token not resolved");
-      return null;
-    }
-    const url =
-      endpointUrl || "https://bedrock-runtime.ap-south-1.amazonaws.com";
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + token,
-          "x-api-key": keyId,
-        },
-        body: JSON.stringify({
-          modelId: process.env.AWS_BEDROCK_MODEL || "qwen.qwen3-vl-235b-a22b",
-          system: [
-            {
-              text: "You are a strict data extraction API. Return a SINGLE, VALID JSON object without markdown formatting.",
-            },
-          ],
-          messages: [{ role: "user", content: [{ text: prompt }] }],
-        }),
-      });
-      if (!res.ok) {
-        err(`Bearer API ${res.status}: ${await res.text()}`);
-        return null;
-      }
-      const json = await res.json();
-      return (
-        json.output?.message?.content?.[0]?.text ||
-        json.content?.[0]?.text ||
-        JSON.stringify(json)
-      );
-    } catch (e) {
-      err(`Bearer API error: ${e.message}`);
-      return null;
-    }
-  }
-
-  if (!keyId || !secretKey) {
-    err("No AWS credentials found.");
-    return null;
-  }
-  try {
-    const client = new BedrockRuntimeClient({
-      region: process.env.AWS_REGION || "ap-south-1",
-      credentials: { accessKeyId: keyId, secretAccessKey: secretKey },
-    });
-    const command = new ConverseCommand({
-      modelId: process.env.AWS_BEDROCK_MODEL || "qwen.qwen3-vl-235b-a22b",
-      system: [
-        {
-          text: "You are a strict data extraction API. Return a SINGLE, VALID JSON object without markdown formatting.",
-        },
-      ],
-      messages: [{ role: "user", content: [{ text: prompt }] }],
-    });
-    const result = await client.send(command);
-    return result.output?.message?.content?.[0]?.text;
-  } catch (e) {
-    err(`Bedrock SDK error: ${e.name} - ${e.message}`);
-    return null;
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AI — RETRY WITH EXPONENTIAL BACKOFF
-// ✅ Now wrapped in the global AI concurrency slot (withAISlot) so it never
-// fires more than MAX_CONCURRENT_AI calls at once across ALL clients —
-// prevents AWS Bedrock throttling as client count scales up.
-// ✅ Backoff shortened (was attempt*4000 = up to 8s between tries) so a
-// failing call doesn't eat into the 1-2 min delivery budget as much.
-// ═══════════════════════════════════════════════════════════════════════════
-async function callBedrockWithRetry(prompt, maxRetries = 3) {
-  return withAISlot(async () => {
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        const result = await callBedrockAI(prompt);
-        if (result) return result;
-        warn(`AI attempt ${attempt}/${maxRetries} returned null`);
-      } catch (e) {
-        warn(`AI attempt ${attempt}/${maxRetries} threw: ${e.message}`);
-      }
-      if (attempt < maxRetries) {
-        const backoff = attempt * 2000;
-        warn(`Backing off ${backoff / 1000}s before retry...`);
-        await delay(backoff);
-      }
-    }
-    err("All AI retry attempts exhausted");
-    return null;
-  });
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AI OUTPUT VALIDATION
-// ═══════════════════════════════════════════════════════════════════════════
-function validateOrderData(data, vendorType) {
-  const errors = [];
-  const warnings = [];
-
-  if (!data.deliveryDate || !data.deliveryDate.match(/^\d{4}-\d{2}-\d{2}$/)) {
-    errors.push(`Invalid deliveryDate: "${data.deliveryDate}"`);
-  } else {
-    const daysDiff = (new Date(data.deliveryDate) - new Date()) / 86400000;
-    if (daysDiff < -1 || daysDiff > 30) {
-      warnings.push(
-        `Suspicious deliveryDate: ${data.deliveryDate} (${daysDiff.toFixed(0)} days from today)`,
-      );
-    }
-  }
-
-  if (data.deliveryTime && !data.deliveryTime.match(/^\d{2}:\d{2}$/)) {
-    warnings.push(`Invalid deliveryTime format: "${data.deliveryTime}"`);
-    data.deliveryTime = "";
-  }
-
-  if (!data.items || data.items.length === 0) {
-    errors.push("No items found");
-  } else {
-    const qtyHardCap = vendorType === "railfood" ? 500 : 200;
-    for (const item of data.items) {
-      if (item.quantity > qtyHardCap) {
-        warnings.push(
-          `Suspiciously high quantity for "${item.name}": ${item.quantity} (capped at ${qtyHardCap})`,
-        );
-        item.quantity = qtyHardCap;
-      }
-      if (item.quantity <= 0) item.quantity = 1;
-      if (item.price < 0) {
-        warnings.push(`Negative price for "${item.name}"`);
-        item.price = 0;
-      }
-      if (item.price > 5000) {
-        warnings.push(
-          `Unusually high price for "${item.name}": ₹${item.price}`,
-        );
-      }
-    }
-  }
-
-  if (
-    data.totalAmount <= 0 &&
-    vendorType !== "travelkhana" &&
-    vendorType !== "yatribhojan"
-  ) {
-    warnings.push("totalAmount is 0 or missing");
-  }
-  if (data.totalAmount > 10000) {
-    warnings.push(`Unusually high totalAmount: ₹${data.totalAmount}`);
-  }
-
-  if (data.coach && data.coach.length > 20) {
-    warnings.push(`Coach value suspiciously long: "${data.coach}"`);
-  }
-
-  if (data.contactNo) {
-    const raw = data.contactNo.trim();
-    const allDigits = raw.replace(/\D/g, "");
-    if (allDigits.length === 10) {
-      data.contactNo = allDigits;
-    } else if (allDigits.length > 10) {
-      const match = raw.match(/(?:^|[^\d])([6-9]\d{9})(?:[^\d]|$)/);
-      if (match) {
-        data.contactNo = match[1];
-      } else {
-        const first10 = allDigits.slice(0, 10);
-        if (/^[6-9]/.test(first10)) {
-          data.contactNo = first10;
-          warnings.push(
-            `Multiple contact numbers — using first: "${first10}" from "${raw}"`,
-          );
-        } else {
-          warnings.push(`Could not extract valid mobile from: "${raw}"`);
-          data.contactNo = "";
-        }
-      }
-    } else {
-      warnings.push(`Contact number not 10 digits: "${raw}"`);
-      data.contactNo = "";
-    }
-  }
-
-  if (!["COD", "Prepaid"].includes(data.paymentType)) {
-    warnings.push(
-      `Unknown paymentType "${data.paymentType}" — defaulting to COD`,
-    );
-    data.paymentType = "COD";
-  }
-
-  return { errors, warnings, data };
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AI — FILL MISSING FIELDS FROM DOM PARSE
-// ═══════════════════════════════════════════════════════════════════════════
-async function fillMissingFields(emailText, missingFieldsStr, tag) {
-  const fieldDescriptions = {
-    deliveryDate: "deliveryDate in YYYY-MM-DD format (e.g. 2026-06-06)",
-    deliveryTime: "deliveryTime in HH:MM 24-hour format (e.g. 15:20)",
-    customerName: "customerName (full name of the person who placed the order)",
-    trainInfo:
-      "trainInfo (train number and name, e.g. 22932 / JSM BDTS SF EXP)",
-    coach: "coach (coach/berth number, e.g. B4/63)",
-    contactNo: "contactNo (10-digit mobile number)",
-    orderNo: "orderNo (order reference number)",
-    paymentType: "paymentType (COD or Prepaid)",
-    STATION: "delivery station name exactly as written (e.g. 'MERTA ROAD (MTD)'). Empty string if not present",
-    items: "items (array of {name, quantity, price})",
-    totalAmount: "totalAmount (total order value as number)",
-    tax: "tax (GST/tax amount as number)",
-  };
-
-  const fieldList = missingFieldsStr
-    .split(", ")
-    .map((f) => fieldDescriptions[f] || f)
-    .join(", ");
-
-  const prompt = `Extract ONLY the following fields from this train food delivery order email.
-Return a SINGLE VALID JSON object containing ONLY these fields — no extra fields, no markdown formatting, no explanation.
-
-Fields to extract: ${fieldList}
-
-Rules:
-- deliveryDate must be YYYY-MM-DD format
-- deliveryTime must be HH:MM 24-hour format
-- items must be an array of {name: string, quantity: number, price: number}
-- totalAmount, tax must be plain numbers (not strings)
-- If a field is not found in the email, set it to null
-
-Email:
-${emailText}`;
-
-  const result = await callBedrockWithRetry(prompt);
-  if (!result) return null;
-  try {
-    return JSON.parse(result);
-  } catch (_) {}
-  const m = result.match(/```(?:json)?\s*([\s\S]*?)```/);
-  if (m) {
-    try {
-      return JSON.parse(m[1]);
-    } catch (_) {}
-  }
-  const obj = result.match(/\{[\s\S]*\}/);
-  if (obj) {
-    try {
-      return JSON.parse(obj[0]);
-    } catch (_) {}
-  }
-  warn(`${tag} fillMissingFields: could not parse AI response as JSON`);
-  return null;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AI — PARSE NEW ORDER EMAIL
-// ═══════════════════════════════════════════════════════════════════════════
-async function parseWithAWS(rawText, subject, senderEmail) {
-  const lowerFrom = senderEmail.toLowerCase();
-  let vendorName = "",
-    vendorType = "generic";
-
-  for (const v of VENDOR_MAP) {
-    if (lowerFrom.includes(v.match)) {
-      vendorName = v.name;
-      vendorType = v.type;
-      break;
-    }
-  }
-  if (!vendorName) {
-    try {
-      const parts = lowerFrom.split("@")[1]?.split(".") || [];
-      const root = parts.length > 2 ? parts[parts.length - 2] : parts[0];
-      vendorName = root.charAt(0).toUpperCase() + root.slice(1);
-    } catch (_) {}
-  }
-
-  log(`   🏷️ Vendor: ${vendorName || "Unknown"} (${vendorType})`);
-  const vendorRule = VENDOR_RULES[vendorType] || VENDOR_RULES.generic;
-
-  const prompt = `
-You are a STRICT invoice/order parser.
-VENDOR: ${vendorType} | VENDOR NAME: "${vendorName}"
-
-${vendorRule}
-
-STRICT GLOBAL RULES (apply to ALL vendors):
-1. OUTPUT vendorName as "${vendorName}" exactly.
-2. ORDER NUMBER: Follow the ORDER NO instruction in the vendor rule above EXACTLY.
-   Strip any leading "#" symbol. Use only the field the rule specifies — do NOT substitute other IDs.
-3. QUANTITY: from quantity column or explicit marker (X, ×, -prefix) ONLY.
-   Numbers inside item descriptions are NEVER quantity.
-   VERIFY: Price × Qty ≈ Row Total — BUT ONLY if the vendor rule above does NOT say "DO NOT verify".
-   If the vendor rule explicitly says "DO NOT verify Price × Quantity = Total", skip this check entirely.
-4. DATE: always output YYYY-MM-DD.
-5. DELIVERY TIME: ETA only, HH:MM 24hr format.
-6. PHONE: 10-digit mobile number only.
-7. COACH: capture the FULL coach+seat value.
-   - Single combined field (e.g. "Coach/Seat: M2/ 74"): normalise to "COACH/SEAT" (e.g. "M2/74").
-   - Two separate fields (e.g. IRCTC "Coach No: B6" + "Seat No: 67"): combine as "CoachValue/SeatValue".
-   - NEVER truncate the seat number.
-8. PAYMENT: "COD"/"Cash on Delivery"/"CASH_ON_DELIVERY"→"COD"; "PRE_PAID"/"PREPAID"/"Online"/"ONLINE"→"Prepaid".
-
-JSON SCHEMA (return this exact structure, no markdown):
-{"_thinking":"...","deliveryDate":"YYYY-MM-DD","deliveryTime":"HH:MM","items":[{"name":"","quantity":1,"price":0}],"subTotal":0,"tax":0,"deliveryCharge":0,"totalAmount":0,"orderNo":"","vendorName":"${vendorName}","customerName":"","contactNo":"","trainInfo":"","coach":"","station":"","paymentType":"COD","remark":""}
-
-SENDER: "${senderEmail}" | SUBJECT: "${subject}"
-BODY:
-${rawText.substring(0, 15000)}`;
-
-  try {
-    const raw = await callBedrockWithRetry(prompt);
-    if (!raw) {
-      err("Empty response from Bedrock after retries");
-      return null;
-    }
-
-    const data = JSON.parse(raw.replace(/```json|```/g, "").trim());
-    data.orderNo = data.orderNo?.toString().trim() || "";
-    data.pnr = data.pnr?.toString().trim() || "";
-    if (!data.orderNo && !data.pnr) data.orderNo = `AUTO_${Date.now()}`;
-    data.vendorName = vendorName;
-
-    if (Array.isArray(data.items)) {
-      let sub = 0;
-      for (const item of data.items) {
-        item.quantity = parseInt(item.quantity, 10) || 1;
-        item.price = parseFloat(item.price) || 0;
-        if (item.quantity <= 0) item.quantity = 1;
-        sub += item.price * item.quantity;
-        log(
-          `      ${item.name}: ₹${item.price} × ${item.quantity} = ₹${item.price * item.quantity}`,
-        );
-      }
-      if (
-        vendorType !== "railfood" &&
-        Math.abs((parseFloat(data.subTotal) || 0) - sub) > 5
-      ) {
-        warn(`      SubTotal mismatch — correcting to ₹${sub}`);
-        data.subTotal = sub;
-      }
-    }
-
-    const {
-      errors,
-      warnings,
-      data: validatedData,
-    } = validateOrderData(data, vendorType);
-    if (warnings.length > 0)
-      warn(`   ⚠️ Validation warnings: ${warnings.join(" | ")}`);
-    if (errors.length > 0) {
-      err(`   ❌ Validation FAILED: ${errors.join(" | ")}`);
-      return null;
-    }
-    return validatedData;
-  } catch (e) {
-    err(`Parse error: ${e.message}`);
-    return null;
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AI — PARSE UPDATE EMAIL
-// ═══════════════════════════════════════════════════════════════════════════
-async function parseUpdateEmail(rawText, subject, existingOrder) {
-  const prompt = `
-You are an ORDER UPDATE extractor. This email is a CHANGE NOTIFICATION for an existing order.
-
-Current DB values:
-- Coach/Seat: ${existingOrder.coach || "N/A"}
-- Delivery Date: ${existingOrder.deliveryDate || "N/A"}
-- Delivery Time: ${existingOrder.deliveryTime || "N/A"}
-- Contact No: ${existingOrder.contactNo || "N/A"}
-- Train Info: ${existingOrder.trainInfo || "N/A"}
-- Payment: ${existingOrder.paymentType || "N/A"}
-- Total: ${existingOrder.totalAmount || "N/A"}
-- Items: ${JSON.stringify(existingOrder.items || [])}
-
-STRICT RULES:
-1. A field is changed ONLY if the email LITERALLY states it is being updated.
-2. DO NOT extract a field that appears only for reference/context.
-3. DO NOT guess or fill in fields not explicitly stated as changed.
-4. Output null for every unchanged field — no exceptions.
-5. "remark" = plain English description of what changed.
-
-JSON (always include all keys, null if unchanged):
-{"_thinking":"quote the exact text proving each change, or state not mentioned","coach":null,"deliveryDate":null,"deliveryTime":null,"contactNo":null,"trainInfo":null,"paymentType":null,"totalAmount":null,"items":null,"subTotal":null,"remark":""}
-
-SUBJECT: "${subject}"
-BODY: ${rawText.substring(0, 10000)}`;
-
-  try {
-    const raw = await callBedrockWithRetry(prompt);
-    if (!raw) return null;
-    return JSON.parse(raw.replace(/```json|```/g, "").trim());
-  } catch (e) {
-    err(`Update parse error: ${e.message}`);
-    return null;
-  }
-}
-
-function buildChangePayload(existingOrder, updateResult) {
+function buildChangePayload(existingOrder, newData) {
   const FIELDS = [
     "coach",
     "deliveryDate",
@@ -2078,16 +1602,17 @@ function buildChangePayload(existingOrder, updateResult) {
   const changeLog = [];
 
   for (const field of FIELDS) {
-    const aiVal = updateResult[field];
-    if (aiVal === null || aiVal === undefined) continue;
+    const newRaw = newData[field];
+    if (newRaw === null || newRaw === undefined) continue;
     if (field === "items") {
-      if (JSON.stringify(aiVal) === JSON.stringify(existingOrder.items || []))
+      if (!Array.isArray(newRaw) || newRaw.length === 0) continue;
+      if (JSON.stringify(newRaw) === JSON.stringify(existingOrder.items || []))
         continue;
-      changes.items = aiVal;
+      changes.items = newRaw;
       changeLog.push("items updated");
       continue;
     }
-    const newVal = aiVal.toString().trim();
+    const newVal = newRaw.toString().trim();
     const oldVal = (existingOrder[field] || "").toString().trim();
     if (
       !newVal ||
@@ -2097,7 +1622,7 @@ function buildChangePayload(existingOrder, updateResult) {
       newVal === "HH:MM"
     )
       continue;
-    changes[field] = aiVal;
+    changes[field] = newRaw;
     changeLog.push(`${field}: "${oldVal}" → "${newVal}"`);
   }
   return { changes, changeLog };
@@ -2189,7 +1714,7 @@ async function sendNewOrderPush(clientId, orderData, tag) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// EMAIL PROCESSOR
+// EMAIL PROCESSOR  (DOM-only)
 // ═══════════════════════════════════════════════════════════════════════════
 async function processEmail(
   item,
@@ -2221,6 +1746,7 @@ async function processEmail(
       );
       if (processedSnap.exists()) {
         const prevStatus = processedSnap.data().status;
+        // legacy retry-able statuses (old AI flow) ko bhi ab DOM se dobara try karte hain
         if (prevStatus !== "incomplete_data" && prevStatus !== "ai_failed" && prevStatus !== "ai_in_progress") {
           log(`${tag} UID ${uidStr} already in DB (${prevStatus}) — skipping`);
           emailSet.add(uidStr);
@@ -2237,11 +1763,9 @@ async function processEmail(
     }
 
     // ✅ LAYER 3 — full body fetch wrapped in withTimeout (fixes IMAP_HANG).
-    // Previously this call had NO timeout at all — a half-open socket here
-    // would freeze this email's processing forever, silently blocking the
-    // whole Promise.allSettled batch. Now it fails fast at 20s and the outer
-    // catch below handles it as a normal retry-next-cycle case. Also passes
-    // `connection` so a timeout force-closes the stale socket (FIX #5).
+    // Fails fast at 20s and the outer catch below handles it as a normal
+    // retry-next-cycle case. Also passes `connection` so a timeout
+    // force-closes the stale socket (FIX #5).
     const fullMsg = await withTimeout(
       connection.search([["UID", uid]], { bodies: [""], markSeen: false }),
       20000,
@@ -2254,6 +1778,8 @@ async function processEmail(
     );
 
     // Guard 4 — date filter (production: only emails since client was created)
+    // emailDate = email ki received date (Date header) — delivery date
+    // resolve karne ke liye bhi use hoti hai.
     const emailDate = parsed.date ? new Date(parsed.date) : new Date();
     const FETCH_SINCE = new Date(clientCreatedAt || Date.now());
     if (emailDate < FETCH_SINCE) {
@@ -2342,171 +1868,54 @@ async function processEmail(
       }
     }
 
-    // ── Build fullText for AI path ────────────────────────────────────────
+    // ── fullText: sirf station fallback ke liye ───────────────────────────
     let fullText = parsed.text || "";
-    if (!fullText && parsed.html) {
-      fullText = htmlToText(parsed.html);
-      log(
-        `${tag} HTML-only email — stripped to plain text (${fullText.length} chars)`,
-      );
-    }
-    for (const att of parsed.attachments || []) {
-      if (att.contentType === "application/pdf") {
-        try {
-          const pdf = await pdfParse(att.content);
-          const pdfText = (pdf.text || "").trim();
-          if (pdfText.length < 50) {
-            warn(
-              `${tag} PDF extracted only ${pdfText.length} chars — may be image-based`,
-            );
-          }
-          if (pdfText) fullText += "\n\n--- PDF ---\n" + pdfText;
-        } catch (e) {
-          warn(`${tag} PDF parse error: ${e.message}`);
-        }
-      }
-    }
+    if (!fullText && parsed.html) fullText = htmlToText(parsed.html);
 
-    log(`${tag} 🤖 Parsing: "${subject}" (From: ${fromAddress})`);
+    log(`${tag} 📨 Parsing: "${subject}" (From: ${fromAddress})`);
 
-    // ── PATH A: DOM parsing ───────────────────────────────────────────────
+    // ── DOM parsing (ab ye hi ek-matra path hai) ──────────────────────────
     let orderData = null;
+    let failReason = "";
     const domCfg = VENDOR_DOM_CONFIGS[detectedType];
+    // line-based vendors ke liye plain-text email bhi chalegi
+    const domSource =
+      parsed.html || (domCfg && domCfg.lineBased ? parsed.text : null);
 
-    if (domCfg && parsed.html) {
+    if (!domCfg) {
+      failReason = `no DOM config for vendor "${detectedType}"`;
+    } else if (!domSource) {
+      failReason = "email has no html/text body";
+    } else {
       log(`${tag}    🏗️  DOM parsing for ${detectedName}`);
       orderData = parseDomOrder(
-        parsed.html,
+        domSource,
         detectedName,
         detectedType,
         domCfg,
         tag,
+        { receivedAt: emailDate }, // ✅ ambiguous delivery date resolve karne ke liye
       );
-      if (orderData) {
-        log(`${tag}    ✅ DOM parse succeeded — Bedrock not called`);
-        const missingFields = getMissingFields(orderData);
-        if (missingFields) {
-          log(
-            `${tag}    🔄 DOM partial — filling missing: [${missingFields}] via targeted AI`,
-          );
-          const fill = await fillMissingFields(fullText, missingFields, tag);
-          if (fill) {
-            let merged = 0;
-            for (const [key, val] of Object.entries(fill)) {
-              if (
-                val !== null &&
-                val !== undefined &&
-                val !== "" &&
-                val !== "N/A"
-              ) {
-                const current = orderData[key];
-                if (
-                  current === null ||
-                  current === undefined ||
-                  current === "" ||
-                  current === "N/A" ||
-                  current === "Unknown" ||
-                  current === "YYYY-MM-DD"
-                ) {
-                  orderData[key] = val;
-                  merged++;
-                }
-              }
-            }
-            log(
-              `${tag}    ✅ AI filled ${merged}/${missingFields.split(", ").length} missing fields`,
-            );
-          } else {
-            warn(
-              `${tag}    ⚠️  AI fill failed — fields will remain missing, retry on next cycle`,
-            );
-          }
-        }
-      } else {
-        warn(`${tag}    ⚠️  DOM parse failed — falling back to AI`);
-      }
+      if (!orderData) failReason = "DOM parse returned null";
     }
 
-    // ── PATH B: AI / Bedrock ──────────────────────────────────────────────
-    let currentAiAttemptNo = null; // ✅ FIX #1 — tracked across whole function now
-    if (!orderData) {
-      let previousAttempts = 0;
-      try {
-        const prevSnap = await getDoc(
-          doc(db, "processed_emails", emailDocId(clientId, uidStr)),
-        );
-        if (prevSnap.exists()) {
-          previousAttempts = prevSnap.data().aiAttempts || 0;
-        }
-      } catch (_) {}
-
-      if (previousAttempts >= MAX_AI_ATTEMPTS) {
-        warn(
-          `${tag} UID ${uidStr} has failed AI parse ${previousAttempts}/${MAX_AI_ATTEMPTS} times — permanently skipping`,
-        );
-        sessionUIDCache.add(uid);
-        await recordProcessedEmail(uidStr, "", "ai_exhausted", clientId, {
-          aiAttempts: previousAttempts,
-          subject,
-          from: fromAddress,
-          exhaustedAt: new Date().toISOString(),
-        });
-        await markEmailAsRead(connection, uid);
-        return;
-      }
-
-      const thisAttemptNo = previousAttempts + 1;
-      currentAiAttemptNo = thisAttemptNo; // ✅ FIX #1
-      log(`${tag}    🤖 AI attempt ${thisAttemptNo}/${MAX_AI_ATTEMPTS} for UID ${uidStr}`);
-      try {
-        await setDoc(
-          doc(db, "processed_emails", emailDocId(clientId, uidStr)),
-          {
-            status: "ai_in_progress",
-            orderNo: "",
-            clientId,
-            aiAttempts: thisAttemptNo,
-            lastAttemptAt: new Date().toISOString(),
-            subject,
-            from: fromAddress,
-          },
-          { merge: true },
-        );
-      } catch (_) {}
-
-      orderData = await parseWithAWS(fullText, subject, fromAddress);
-
-      if (!orderData) {
-        const isExhausted = thisAttemptNo >= MAX_AI_ATTEMPTS;
-        try {
-          await setDoc(
-            doc(db, "processed_emails", emailDocId(clientId, uidStr)),
-            {
-              status: isExhausted ? "ai_exhausted" : "ai_failed",
-              aiAttempts: thisAttemptNo,
-              lastAttemptAt: new Date().toISOString(),
-            },
-            { merge: true },
-          );
-        } catch (_) {}
-
-        if (isExhausted) {
-          warn(
-            `${tag} UID ${uidStr} reached MAX_AI_ATTEMPTS (${MAX_AI_ATTEMPTS}) — permanently skipping`,
-          );
-          sessionUIDCache.add(uid);
-          await markEmailAsRead(connection, uid);
-        } else {
-          log(
-            `${tag}    ❌ AI attempt ${thisAttemptNo}/${MAX_AI_ATTEMPTS} failed — will retry next cycle`,
-          );
-        }
-        return;
+    if (orderData) {
+      const missing = getMissingFields(orderData);
+      if (missing) {
+        failReason = `missing fields: ${missing}`;
+        orderData = null;
       }
     }
 
     if (!orderData) {
-      log(`${tag}    ❌ All parse paths failed — will retry next cycle`);
+      warn(`${tag}    ❌ DOM parse failed (${failReason}) — UID ${uidStr} skipped`);
+      sessionUIDCache.add(uid);
+      await recordProcessedEmail(uidStr, "", "dom_failed", clientId, {
+        reason: failReason,
+        subject,
+        from: fromAddress,
+      });
+      await markEmailAsRead(connection, uid);
       return;
     }
 
@@ -2521,41 +1930,15 @@ async function processEmail(
       .replace(/\//g, "-")
       .trim();
 
-    // ✅ FIX #1 — previously: AI succeeded but produced no usable order
-    // number (AUTO_ fallback) just `return`ed here, leaving the Firestore
-    // status stuck at "ai_in_progress" forever. Because that status is
-    // NOT one of the terminal ones checked at the top of this function, the
-    // email would be re-sent to Bedrock on every single cycle forever —
-    // silent, unbounded AI cost with no cap. Now this path also counts
-    // against MAX_AI_ATTEMPTS and gets permanently retired once exhausted,
-    // exactly like a hard AI failure.
-    if (!finalOrderNo || finalOrderNo.startsWith("AUTO_")) {
-      const attemptNo = currentAiAttemptNo || 1;
-      const isExhausted = attemptNo >= MAX_AI_ATTEMPTS;
-      try {
-        await setDoc(
-          doc(db, "processed_emails", emailDocId(clientId, uidStr)),
-          {
-            status: isExhausted ? "ai_exhausted" : "ai_failed",
-            aiAttempts: attemptNo,
-            lastAttemptAt: new Date().toISOString(),
-            note: "AI parsed but no usable order number extracted",
-          },
-          { merge: true },
-        );
-      } catch (_) {}
-
-      if (isExhausted) {
-        warn(
-          `${tag}    ⚠️ No valid order number after ${attemptNo}/${MAX_AI_ATTEMPTS} attempts — permanently skipping UID ${uidStr}`,
-        );
-        sessionUIDCache.add(uid);
-        await markEmailAsRead(connection, uid);
-      } else {
-        log(
-          `${tag}    ⚠️ No valid order number extracted (attempt ${attemptNo}/${MAX_AI_ATTEMPTS}) — stays unread for retry`,
-        );
-      }
+    if (!finalOrderNo) {
+      warn(`${tag}    ❌ No order number found — UID ${uidStr} skipped`);
+      sessionUIDCache.add(uid);
+      await recordProcessedEmail(uidStr, "", "dom_failed", clientId, {
+        reason: "no order number",
+        subject,
+        from: fromAddress,
+      });
+      await markEmailAsRead(connection, uid);
       return;
     }
 
@@ -2603,30 +1986,20 @@ async function processEmail(
         }
       }
 
-      // ── ORDER EXISTS → check for explicit changes ──────────────────────
+      // ── ORDER EXISTS → compare fields, apply changes ───────────────────
       if (existingOrder) {
         log(
-          `${tag}    🔄 #${finalOrderNo} in DB — checking for explicit changes...`,
+          `${tag}    🔄 #${finalOrderNo} in DB — checking for changes...`,
         );
-        const updateResult = await parseUpdateEmail(
-          fullText,
-          subject,
-          existingOrder,
-        );
-        if (!updateResult) {
-          log(`${tag}    ❌ Update parse failed — stays unread`);
-          return;
-        }
-        log(`${tag}    🧠 ${updateResult._thinking}`);
 
         const { changes, changeLog } = buildChangePayload(
           existingOrder,
-          updateResult,
+          orderData,
         );
 
         if (Object.keys(changes).length === 0) {
           log(
-            `${tag}    ℹ️ No explicit changes for #${finalOrderNo} — recording as duplicate`,
+            `${tag}    ℹ️ No changes for #${finalOrderNo} — recording as duplicate`,
           );
         } else {
           const updatePayload = {
@@ -2638,8 +2011,7 @@ async function processEmail(
                 updatedAt: new Date().toISOString(),
                 subject,
                 changes,
-                remark:
-                  updateResult.remark || `Updated: ${changeLog.join(", ")}`,
+                remark: `Updated: ${changeLog.join(", ")}`,
               },
             ],
           };
@@ -2663,22 +2035,9 @@ async function processEmail(
         );
         await markEmailAsRead(connection, uid);
 
-      // ── NEW ORDER → validate then save ──────────────────────────────────
+      // ── NEW ORDER → save (required fields already validated above) ──────
       } else {
-        log(`${tag}    🆕 New order #${finalOrderNo} — validating fields...`);
-        const missing = getMissingFields(orderData);
-        if (missing) {
-          log(
-            `${tag}    ⚠️ INCOMPLETE — missing: [${missing}] — stays UNREAD for retry`,
-          );
-          await recordProcessedEmail(
-            uidStr,
-            finalOrderNo,
-            "incomplete_data",
-            clientId,
-          );
-          return;
-        }
+        log(`${tag}    🆕 New order #${finalOrderNo} — saving...`);
 
         const newDoc = {
           ...orderData,
@@ -2785,7 +2144,7 @@ async function pollClientInbox(
 
   // ✅ Prevents overlapping cycle() runs — the IDLE 'mail' event can fire
   // while a scheduled/fallback cycle() is already mid-flight (e.g. busy
-  // with Firestore/Bedrock calls). Without this guard, two cycle() calls
+  // with Firestore calls). Without this guard, two cycle() calls
   // could both grab the same IMAP connection at once and corrupt state.
   let cycleRunning = false;
 
@@ -2927,7 +2286,7 @@ async function pollClientInbox(
   // ✅ FIX #1 — IMAP IDLE: PUSH-BASED INSTANT DELIVERY
   //
   // Problem: the old design relied ENTIRELY on setTimeout(cycle, 30000) —
-  // a fixed 30s poll. Best case delay was 0-30s; worst case (AI retries,
+  // a fixed 30s poll. Best case delay was 0-30s; worst case (retries,
   // reconnects) stretched into minutes. This scaled the SAME regardless of
   // client count, but never gave a real "always fast" guarantee.
   //
@@ -2938,10 +2297,9 @@ async function pollClientInbox(
   // IMMEDIATELY when this event fires. Delivery becomes near-instant
   // (seconds) instead of tied to a fixed interval.
   //
-  // The scheduled setTimeout(cycle, ...) below is KEPT as a fallback safety
-  // net (shortened to 20s) — in case a push notification is ever missed,
-  // the fallback still guarantees a check well within the "never more than
-  // 1-2 min" target.
+  // The scheduled catch-up timer below is KEPT as a fallback safety
+  // net — in case a push notification is ever missed, the fallback still
+  // guarantees a check.
   // ═══════════════════════════════════════════════════════════════════════
   function attachMailListener(connection, cycleFn) {
     try {
@@ -3059,7 +2417,7 @@ async function pollClientInbox(
           if (wasMarkedRead(connection, uid)) {
             if (pending.delete(uid)) changed = true; // done
           } else if (!pending.has(uid)) {
-            pending.add(uid); // retry-able (incomplete / ai_failed etc.)
+            pending.add(uid); // retry-able (e.g. IMAP fetch timeout etc.)
             changed = true;
           }
           if (uid > pollerState.lastUid) {
@@ -3073,13 +2431,8 @@ async function pollClientInbox(
         }
       }
 
-      // ✅ Adaptive batch delay — the old fixed 2000ms gap between every
-      // batch of 3 added up fast on a busy inbox (e.g. 9 emails = 2 gaps =
-      // 4s of pure waiting, on top of AI/DOM processing time). Bedrock
-      // calls are now globally slot-limited (MAX_CONCURRENT_AI) instead,
-      // so batches no longer need to be artificially spaced out to protect
-      // AWS — the delay here is now just a light breather for very large
-      // batches, and is skipped entirely for small ones.
+      // Light breather between batches for very large inboxes; skipped
+      // almost entirely for small ones.
       const BATCH_SIZE = 3;
       for (let i = 0; i < newMessages.length; i += BATCH_SIZE) {
         if (cancelled) break;
@@ -3221,11 +2574,9 @@ async function pollClientInbox(
 
             // ✅ FIX #2 — IMMEDIATE RETRY AFTER RECONNECT
             // Problem: previously, after a successful reconnect, the code
-            // just fell through to the bottom setTimeout(cycle, 30000) —
-            // meaning ANY mail that arrived during the drop/reconnect
-            // window sat unprocessed for up to another 30s on top of the
-            // reconnect time itself. Chained drops (as seen in the Paras
-            // Gayatri Bhavan logs) could stack this into minutes.
+            // just fell through to the bottom timer — meaning ANY mail that
+            // arrived during the drop/reconnect window sat unprocessed for
+            // up to another interval on top of the reconnect time itself.
             // Fix: run the cycle immediately once reconnected, so a mail
             // that arrived during the outage is picked up right away
             // instead of waiting for the next scheduled tick.
@@ -3373,8 +2724,8 @@ async function watchClients() {
   //   1. Missing poller (original check) — active client with no entry in
   //      activePolls at all → start one.
   //   2. STALE poller (NEW) — client has an entry, but pollerHealth shows
-  //      no activity (`lastActivityAt`) for more than STALE_POLLER_MS (5
-  //      min) → treat as stuck, force-stop the old one and start fresh.
+  //      no activity (`lastActivityAt`) for more than STALE_POLLER_MS →
+  //      treat as stuck, force-stop the old one and start fresh.
   //      This is what would have caught the Paras Bhavan freeze even if
   //      its root cause had been something we hadn't already patched.
   // ═══════════════════════════════════════════════════════════════════════
