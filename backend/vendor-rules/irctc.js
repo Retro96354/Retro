@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * VENDOR: IRCTC eCATERING
+ * VENDOR: IRCTC eCATERING 
  * Sender domains: ecatering.irctc.co.in, foodontrack.com
  * Content-Type: text/html; charset=utf-8 — pure HTML single part, NO text/plain.
  * Transfer: quoted-printable
