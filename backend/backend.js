@@ -737,6 +737,213 @@ app.post(
   },
 );
 
+// ═══════════════════════════════════════════════════════════════════════════
+// STATION STAFF ACCESS (Passwordless Staff Login + Updatable Per-Station PIN)
+// ═══════════════════════════════════════════════════════════════════════════
+async function requireClientAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!idToken) return res.status(401).json({ error: "Missing auth token" });
+    const decoded = await authAdmin.verifyIdToken(idToken);
+    // Staff custom token par ye claim hota hai -> staff PINs change/read nahi kar sakta
+    if (decoded.staffStationKey) {
+      return res.status(403).json({ error: "Only main client can manage station PINs" });
+    }
+    req.clientUid = decoded.uid;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: "Invalid or expired auth token" });
+  }
+}
+
+// Main Client: apna staffCode, outlets aur PIN status dekhne ke liye (Settings page)
+app.get("/api/staff/pins", rateLimit(30), requireClientAuth, async (req, res) => {
+  try {
+    const clientRef = admin.firestore().doc(`clients/${req.clientUid}`);
+    const snap = await clientRef.get();
+    if (!snap.exists) return res.status(404).json({ error: "Client not found" });
+
+    const data = snap.data() || {};
+    let staffCode = (data.staffCode || "").toString().trim();
+    if (!staffCode) {
+      staffCode = `RT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      await clientRef.set({ staffCode }, { merge: true });
+    }
+
+    const outlets = data.outlets || {};
+    const stationPins = data.stationPins || {};
+    const configured = {};
+    for (const [k, v] of Object.entries(stationPins)) {
+      if (v && v.pinHash) {
+        configured[k] = {
+          station: v.station || outlets[k] || k,
+          hasPin: true,
+          updatedAt: v.updatedAt || null,
+        };
+      }
+    }
+    res.json({ staffCode, outlets, configured });
+  } catch (e) {
+    warn(`GET /api/staff/pins error: ${e.message}`);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Main Client: kisi bhi station ka PIN set, update, ya remove karne ke liye
+app.post("/api/staff/set-pin", rateLimit(20), requireClientAuth, async (req, res) => {
+  try {
+    const { station, pin, remove } = req.body || {};
+    const { station: cleanStation, stationKey } = normalizeStation(station);
+    if (!stationKey) {
+      return res.status(400).json({ error: "Valid station name is required" });
+    }
+
+    const clientRef = admin.firestore().doc(`clients/${req.clientUid}`);
+    if (remove === true) {
+      await clientRef.update({
+        [`stationPins.${stationKey}`]: admin.firestore.FieldValue.delete(),
+      });
+      return res.json({ success: true, stationKey, removed: true });
+    }
+
+    const pinStr = (pin || "").toString().trim();
+    if (!/^\d{4,6}$/.test(pinStr)) {
+      return res.status(400).json({ error: "PIN must be 4 to 6 digits" });
+    }
+
+    const pinHash = await hashPassword(pinStr);
+    const updatedAt = new Date().toISOString();
+
+    await clientRef.set(
+      {
+        outlets: { [stationKey]: cleanStation },
+        stationPins: {
+          [stationKey]: {
+            station: cleanStation,
+            stationKey,
+            pinHash,
+            updatedAt,
+          },
+        },
+      },
+      { merge: true },
+    );
+
+    log(`Station PIN updated for client ${req.clientUid}: ${cleanStation} (${stationKey})`);
+    res.json({ success: true, station: cleanStation, stationKey, updatedAt });
+  } catch (e) {
+    warn(`POST /api/staff/set-pin error: ${e.message}`);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Staff Login Step 1 (No password): Restaurant Code ya Email se stations list laana
+app.post("/api/staff/outlets", rateLimit(20), async (req, res) => {
+  try {
+    const raw = (req.body?.identifier || "").toString().trim();
+    if (!raw) return res.status(400).json({ error: "Enter restaurant code or email" });
+
+    let snap;
+    if (raw.includes("@")) {
+      snap = await admin
+        .firestore()
+        .collection("clients")
+        .where("email", "==", raw.toLowerCase())
+        .limit(1)
+        .get();
+    } else {
+      snap = await admin
+        .firestore()
+        .collection("clients")
+        .where("staffCode", "==", raw.toUpperCase())
+        .limit(1)
+        .get();
+    }
+
+    if (snap.empty) {
+      return res.status(404).json({ error: "Restaurant not found" });
+    }
+
+    const docSnap = snap.docs[0];
+    const data = docSnap.data() || {};
+    if (data.active === false) {
+      return res.status(403).json({ error: "Account disabled. Contact administrator." });
+    }
+
+    const outlets = data.outlets || {};
+    const stationPins = data.stationPins || {};
+    const keys = new Set([...Object.keys(outlets), ...Object.keys(stationPins)]);
+    const stations = Array.from(keys)
+      .map((k) => ({
+        stationKey: k,
+        station: stationPins[k]?.station || outlets[k] || k,
+        hasPin: Boolean(stationPins[k]?.pinHash),
+      }))
+      .sort((a, b) => a.station.localeCompare(b.station));
+
+    res.json({
+      clientId: docSnap.id,
+      businessName: data.businessName || "",
+      stations,
+    });
+  } catch (e) {
+    warn(`POST /api/staff/outlets error: ${e.message}`);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Staff Login Step 2: Station + PIN verify karke Firebase Custom Token dena
+app.post("/api/staff/login", rateLimit(10), async (req, res) => {
+  try {
+    const { clientId, stationKey, pin } = req.body || {};
+    const cid = (clientId || "").toString().trim();
+    const sKey = (stationKey || "").toString().trim();
+    const pinStr = (pin || "").toString().trim();
+
+    if (!cid || !sKey || !pinStr) {
+      return res.status(400).json({ error: "Client, station and PIN are required" });
+    }
+
+    const snap = await admin.firestore().doc(`clients/${cid}`).get();
+    if (!snap.exists) return res.status(404).json({ error: "Restaurant not found" });
+
+    const data = snap.data() || {};
+    if (data.active === false) {
+      return res.status(403).json({ error: "Account disabled. Contact administrator." });
+    }
+
+    const entry = data.stationPins?.[sKey];
+    if (!entry || !entry.pinHash) {
+      return res.status(403).json({ error: "PIN not set for this station yet" });
+    }
+
+    const valid = await verifyPassword(pinStr, entry.pinHash);
+    if (!valid) {
+      return res.status(401).json({ error: "Incorrect station PIN" });
+    }
+
+    const token = await authAdmin.createCustomToken(cid, {
+      email: data.email || "",
+      staffStationKey: sKey,
+      staffStation: entry.station || sKey,
+    });
+
+    log(`Staff login success: ${data.businessName || cid} -> ${entry.station || sKey}`);
+    res.json({
+      token,
+      clientId: cid,
+      businessName: data.businessName || "",
+      email: data.email || "",
+      station: entry.station || sKey,
+      stationKey: sKey,
+    });
+  } catch (e) {
+    warn(`POST /api/staff/login error: ${e.message}`);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.delete(
   "/api/data/client/:clientId/range",
   requireAdmin,
@@ -1676,6 +1883,8 @@ async function sendNewOrderPush(clientId, orderData, tag) {
             customerName: String(orderData.customerName || ""),
             totalAmount: String(orderData.totalAmount || 0),
             trainInfo: String(orderData.trainInfo || ""),
+            station: String(orderData.station || ""),
+            stationKey: String(orderData.stationKey || ""),
             title,
             body,
           },
