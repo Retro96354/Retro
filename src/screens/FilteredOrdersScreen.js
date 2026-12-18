@@ -311,6 +311,18 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
       {/* ── Expanded detail panel ── */}
       {expanded && (
         <View style={styles.expandedContent}>
+          {/* Cancel reason banner — shown only for cancelled orders that have a reason.
+              Works on the Cancelled screen and in the "All Orders" view alike. */}
+          {isCancelled && !!item.cancelReason && item.cancelReason.trim() !== '' && (
+            <View style={styles.cancelReasonBanner}>
+              <Ionicons name="alert-circle" size={18} color="#dc2626" style={{ marginTop: 1 }} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.cancelReasonLabel}>CANCELLATION REASON</Text>
+                <Text style={styles.cancelReasonText}>{item.cancelReason}</Text>
+              </View>
+            </View>
+          )}
+
           <View style={styles.expandedLayout}>
 
             {/* LEFT — Items */}
@@ -355,14 +367,6 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
                 <View style={styles.remarkBox}>
                   <Text style={styles.remarkAlertText}>⚠ SPECIAL INSTRUCTIONS</Text>
                   <Text style={styles.remarkContentText}>{item.remark}</Text>
-                </View>
-              )}
-
-              {/* Cancel reason (only shown when order is cancelled AND a reason was given) */}
-              {isCancelled && item.cancelReason && item.cancelReason.trim() !== '' && (
-                <View style={styles.cancelReasonBox}>
-                  <Text style={styles.cancelReasonLabel}>CANCEL REASON</Text>
-                  <Text style={styles.cancelReasonText}>{item.cancelReason}</Text>
                 </View>
               )}
 
@@ -1362,12 +1366,14 @@ const styles = StyleSheet.create({
   cancelConfirmText: { fontSize: 12, fontWeight: '700', color: '#ffffff' },
 
   // ── Cancel reason (expanded panel) ──
-  cancelReasonBox: {
-    marginTop: 10, padding: 10, backgroundColor: '#fef2f2',
-    borderRadius: 6, borderWidth: 1, borderColor: '#fecaca',
+  cancelReasonBanner: {
+    flexDirection: 'row', alignItems: 'flex-start', gap: 10,
+    marginBottom: 14, padding: 12, backgroundColor: '#fef2f2',
+    borderRadius: 8, borderWidth: 1, borderColor: '#fecaca',
+    borderLeftWidth: 4, borderLeftColor: '#dc2626',
   },
-  cancelReasonLabel: { fontSize: 10, fontWeight: '700', color: '#dc2626', marginBottom: 3, letterSpacing: 0.5 },
-  cancelReasonText:  { fontSize: 12, color: '#7f1d1d', fontWeight: '600', lineHeight: 16 },
+  cancelReasonLabel: { fontSize: 10, fontWeight: '800', color: '#dc2626', marginBottom: 3, letterSpacing: 0.8 },
+  cancelReasonText:  { fontSize: 13, color: '#7f1d1d', fontWeight: '600', lineHeight: 18 },
 
   dropdownBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.15)' },
   assignDropdownContainer: {
