@@ -74,6 +74,11 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
   const [expanded, setExpanded]               = useState(false);
   const [dropdownVisible, setDropdownVisible] = useState(false);
   const [dropdownPos, setDropdownPos]         = useState({ x: 0, y: 0 });
+
+  // ── Cancel-reason popup state ──
+  const [cancelModalVisible, setCancelModalVisible] = useState(false);
+  const [cancelReason, setCancelReason]             = useState('');
+
   const editBtnRef   = React.useRef(null);
   const assignBtnRef = React.useRef(null);
 
@@ -95,7 +100,26 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
 
   const handleStatusSelect = (newStatus) => {
     setDropdownVisible(false);
+    if (newStatus === 'Cancelled') {
+      // Don't cancel right away — open the (optional) reason box first.
+      setCancelReason(item.cancelReason || '');
+      setCancelModalVisible(true);
+      return;
+    }
     onUpdateStatus(item, newStatus);
+  };
+
+  const closeCancelModal = () => {
+    setCancelModalVisible(false);
+    setCancelReason('');
+  };
+
+  // Reason is OPTIONAL — empty string is allowed and cancels normally.
+  const confirmCancel = () => {
+    const reason = cancelReason.trim();
+    setCancelModalVisible(false);
+    setCancelReason('');
+    onUpdateStatus(item, 'Cancelled', reason);
   };
 
   const openDropdown = (e) => {
@@ -235,6 +259,55 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
         </TouchableOpacity>
       </Modal>
 
+      {/* ── Cancel reason modal (reason is OPTIONAL) ── */}
+      <Modal
+        visible={cancelModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={closeCancelModal}
+      >
+        <TouchableOpacity
+          style={styles.cancelBackdrop}
+          activeOpacity={1}
+          onPress={closeCancelModal}
+        >
+          <View
+            style={styles.cancelBox}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={styles.cancelHeader}>
+              <Ionicons name="close-circle-outline" size={18} color="#dc2626" />
+              <Text style={styles.cancelTitle}>Cancel Order {item.orderNo}</Text>
+            </View>
+
+            <Text style={styles.cancelLabel}>
+              Reason <Text style={styles.cancelOptionalTag}>(optional)</Text>
+            </Text>
+            <TextInput
+              style={styles.cancelInput}
+              placeholder="Order kyu cancel kiya? (optional)"
+              placeholderTextColor="#94a3b8"
+              value={cancelReason}
+              onChangeText={setCancelReason}
+              multiline
+              numberOfLines={3}
+              maxLength={300}
+              autoFocus
+            />
+            <Text style={styles.cancelCounter}>{cancelReason.length}/300</Text>
+
+            <View style={styles.cancelActions}>
+              <TouchableOpacity style={styles.cancelBackBtn} onPress={closeCancelModal}>
+                <Text style={styles.cancelBackText}>Go Back</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.cancelConfirmBtn} onPress={confirmCancel}>
+                <Text style={styles.cancelConfirmText}>Cancel Order</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
       {/* ── Expanded detail panel ── */}
       {expanded && (
         <View style={styles.expandedContent}>
@@ -282,6 +355,14 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
                 <View style={styles.remarkBox}>
                   <Text style={styles.remarkAlertText}>⚠ SPECIAL INSTRUCTIONS</Text>
                   <Text style={styles.remarkContentText}>{item.remark}</Text>
+                </View>
+              )}
+
+              {/* Cancel reason (only shown when order is cancelled AND a reason was given) */}
+              {isCancelled && item.cancelReason && item.cancelReason.trim() !== '' && (
+                <View style={styles.cancelReasonBox}>
+                  <Text style={styles.cancelReasonLabel}>CANCEL REASON</Text>
+                  <Text style={styles.cancelReasonText}>{item.cancelReason}</Text>
                 </View>
               )}
 
@@ -827,10 +908,20 @@ export default function FilteredOrdersScreen({ statusFilter, title, clientId }) 
     return () => { cancelled = true; };
   }, [debouncedSearch, filterKey, clientId, isAllOrders, statusFilter, refreshToken]);
 
-  const handleUpdateStatus = async (order, newStatus) => {
+  // `cancelReason` is only passed when newStatus === 'Cancelled' (and it may be
+  // an empty string — the reason is optional). When moving an order to any
+  // other status, any old cancelReason is cleared so stale text doesn't linger.
+  const handleUpdateStatus = async (order, newStatus, cancelReason = '') => {
     try {
-      await updateDoc(doc(db, 'orders', order.id), { status: newStatus });
-      console.log(`[Orders] Status updated for ${order.orderNo} → ${newStatus}. Forcing a clean pagination refresh.`);
+      const payload = { status: newStatus };
+      if (newStatus === 'Cancelled') {
+        payload.cancelReason = cancelReason || null;
+      } else if (order.cancelReason) {
+        payload.cancelReason = null;
+      }
+
+      await updateDoc(doc(db, 'orders', order.id), payload);
+      console.log(`[Orders] Status updated for ${order.orderNo} → ${newStatus}${newStatus === 'Cancelled' ? ` (reason: ${cancelReason || 'none'})` : ''}. Forcing a clean pagination refresh.`);
       // The order may no longer belong in this filtered set (e.g. Active -> Confirmed
       // while viewing the Active tab), so cached cursors are no longer trustworthy.
       // Bumping refreshToken changes queryVersion, which the fetch effect detects
@@ -1234,6 +1325,49 @@ const styles = StyleSheet.create({
   dropdownDot:            { width: 8, height: 8, borderRadius: 4 },
   dropdownItemText:       { fontSize: 13, color: '#334155', fontWeight: '500' },
   dropdownItemTextActive: { color: '#0f172a', fontWeight: '700' },
+
+  // ── Cancel reason modal ──
+  cancelBackdrop: {
+    flex: 1, backgroundColor: 'rgba(0,0,0,0.35)',
+    justifyContent: 'center', alignItems: 'center', padding: 16,
+  },
+  cancelBox: {
+    width: '100%', maxWidth: 380, backgroundColor: 'white',
+    borderRadius: 12, borderWidth: 1, borderColor: '#e2e8f0',
+    padding: 16, shadowColor: '#000',
+    shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.18,
+    shadowRadius: 20, elevation: 14,
+  },
+  cancelHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 },
+  cancelTitle:  { fontSize: 15, fontWeight: '800', color: '#0f172a' },
+  cancelLabel:  { fontSize: 12, fontWeight: '700', color: '#475569', marginBottom: 6 },
+  cancelOptionalTag: { fontWeight: '500', color: '#94a3b8' },
+  cancelInput: {
+    minHeight: 80, textAlignVertical: 'top',
+    borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 8,
+    backgroundColor: '#f8fafc', paddingHorizontal: 12, paddingVertical: 10,
+    fontSize: 13, color: '#0f172a', outlineStyle: 'none',
+  },
+  cancelCounter: { fontSize: 10, color: '#94a3b8', textAlign: 'right', marginTop: 4 },
+  cancelActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 14 },
+  cancelBackBtn: {
+    paddingHorizontal: 14, paddingVertical: 9, borderRadius: 7,
+    borderWidth: 1, borderColor: '#e2e8f0', backgroundColor: '#f8fafc',
+  },
+  cancelBackText: { fontSize: 12, fontWeight: '700', color: '#475569' },
+  cancelConfirmBtn: {
+    paddingHorizontal: 14, paddingVertical: 9, borderRadius: 7,
+    backgroundColor: '#dc2626',
+  },
+  cancelConfirmText: { fontSize: 12, fontWeight: '700', color: '#ffffff' },
+
+  // ── Cancel reason (expanded panel) ──
+  cancelReasonBox: {
+    marginTop: 10, padding: 10, backgroundColor: '#fef2f2',
+    borderRadius: 6, borderWidth: 1, borderColor: '#fecaca',
+  },
+  cancelReasonLabel: { fontSize: 10, fontWeight: '700', color: '#dc2626', marginBottom: 3, letterSpacing: 0.5 },
+  cancelReasonText:  { fontSize: 12, color: '#7f1d1d', fontWeight: '600', lineHeight: 16 },
 
   dropdownBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.15)' },
   assignDropdownContainer: {
