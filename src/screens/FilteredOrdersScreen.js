@@ -266,15 +266,15 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
         animationType="fade"
         onRequestClose={closeCancelModal}
       >
-        <TouchableOpacity
-          style={styles.cancelBackdrop}
-          activeOpacity={1}
-          onPress={closeCancelModal}
-        >
-          <View
-            style={styles.cancelBox}
-            onStartShouldSetResponder={() => true}
-          >
+        <View style={styles.cancelBackdrop}>
+          {/* Dismiss layer is a SIBLING of the box (not its parent), so taps/focus
+              inside the TextInput can never bubble up and close the modal. */}
+          <TouchableOpacity
+            style={StyleSheet.absoluteFill}
+            activeOpacity={1}
+            onPress={closeCancelModal}
+          />
+          <View style={styles.cancelBox}>
             <View style={styles.cancelHeader}>
               <Ionicons name="close-circle-outline" size={18} color="#dc2626" />
               <Text style={styles.cancelTitle}>Cancel Order {item.orderNo}</Text>
@@ -305,7 +305,7 @@ const ExpandableOrderRow = ({ item, onUpdateStatus, onAssign }) => {
               </TouchableOpacity>
             </View>
           </View>
-        </TouchableOpacity>
+        </View>
       </Modal>
 
       {/* ── Expanded detail panel ── */}
